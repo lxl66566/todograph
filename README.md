@@ -82,7 +82,7 @@ Writes through the CLI and MCP are strict: `create` and `update` reject cycles a
 }
 ```
 
-When serving MCP, stdout carries only JSON-RPC frames; logs go to stderr. A file watcher reloads changed files incrementally, so manual edits appear without a restart. The server starts without an initialized workspace: `todograph_list` and `todograph_graph` then name the missing directory, `todograph_create` returns `not_initialized` until `todograph init` ran, and the running session picks the workspace up once it exists.
+When serving MCP, stdout carries only JSON-RPC frames; logs go to stderr. A file watcher reloads changed files incrementally, so manual edits appear without a restart. The server starts without an initialized workspace: `todograph_list` and `todograph_graph` then name the missing directory, `todograph_create` returns `not_initialized` until `todograph init` ran, and the running session picks the workspace up once it exists. Tool input schemas use plain JSON types only; `type`, `status`, `rank` and `format` take plain strings, which some clients could not send as enum values.
 
 ## Safety
 

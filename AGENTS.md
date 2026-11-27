@@ -133,6 +133,8 @@ Both CLI and MCP expose the same core operations:
 - `list` / `todograph_list`: lightweight filtered listing over active items (with optional flag to query `done`/`cancelled`).
 - `doctor` / `todograph_doctor`: return all active `Diagnostic` entries with `fix_hint`.
 
+Tool input schemas MUST use plain JSON types only: wire enums are plain strings whose field description names the values, validated on deserialization. `enum`, `$ref`, `$defs` and `anyOf` made clients send values without quotes.
+
 ## 6. Coding & Testing Standards
 
 - Keep `dag.rs` 100% pure (no filesystem or async runtime dependencies) with thorough unit tests: diamond dependencies, cycles, dangling deps, `done` exclusion, `decision`/`milestone` gating, `pick` ranking, and critical path calculation.

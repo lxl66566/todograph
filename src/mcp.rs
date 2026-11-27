@@ -14,7 +14,7 @@ use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
     model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode},
-    schemars::JsonSchema,
+    schemars::{JsonSchema, Schema, SchemaGenerator},
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
 };
@@ -30,8 +30,8 @@ use crate::{
     },
 };
 
-/// `TodoStatus` on the tool wire, with a JSON Schema for tool input.
-#[derive(Deserialize, JsonSchema)]
+/// `TodoStatus` on the tool wire.
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StatusArg {
     Open,
@@ -52,7 +52,7 @@ impl From<StatusArg> for TodoStatus {
 }
 
 /// `TodoType` on the tool wire.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum TypeArg {
     Task,
@@ -71,7 +71,7 @@ impl From<TypeArg> for TodoType {
 }
 
 /// `RankMode` on the tool wire.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RankArg {
     Priority,
@@ -88,7 +88,7 @@ impl From<RankArg> for RankMode {
 }
 
 /// `GraphFormat` on the tool wire.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FormatArg {
     Wave,
@@ -106,6 +106,31 @@ impl From<FormatArg> for GraphFormat {
     }
 }
 
+/// Gives wire enums the schema of a plain string. An `enum` schema reached some MCP clients as a
+/// constrained value that they sent without quotes; the field descriptions name the values and
+/// deserialization validates them.
+macro_rules! string_schema {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl JsonSchema for $ty {
+                fn inline_schema() -> bool {
+                    true
+                }
+
+                fn schema_name() -> std::borrow::Cow<'static, str> {
+                    stringify!($ty).into()
+                }
+
+                fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+                    String::json_schema(generator)
+                }
+            }
+        )*
+    };
+}
+
+string_schema!(StatusArg, TypeArg, RankArg, FormatArg);
+
 /// Validates a priority level coming from tool input.
 fn priority_from_level(level: u8) -> Result<Priority, StoreError> {
     Priority::from_level(level).ok_or_else(|| {
@@ -116,7 +141,7 @@ fn priority_from_level(level: u8) -> Result<Priority, StoreError> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct GraphParams {
-    /// Output format: `wave` (topological layers with critical path), `mermaid`, or `json`.
+    /// `wave` (default), `mermaid` or `json`.
     format: Option<FormatArg>,
     /// Limit the graph to this todo plus its dependencies and dependents.
     focus: Option<String>,
@@ -142,7 +167,7 @@ impl GraphParams {
 struct PickParams {
     /// Maximum number of todos to pick.
     n: Option<usize>,
-    /// Ranking: `priority` or `dependents`.
+    /// `priority` (default) or `dependents`.
     rank: Option<RankArg>,
     /// Include ready `milestone` nodes.
     include_milestones: Option<bool>,
@@ -178,7 +203,7 @@ struct CreateParams {
     description: String,
     /// Priority level 0..=3, 0 is highest. Defaults to the workspace default.
     priority: Option<u8>,
-    /// Node type: `task`, `decision`, or `milestone`.
+    /// Node type: task, decision or milestone.
     #[serde(rename = "type")]
     ty: Option<TypeArg>,
     /// Dependency ids.
@@ -217,10 +242,10 @@ struct UpdateParams {
     description: Option<String>,
     /// New priority level 0..=3.
     priority: Option<u8>,
-    /// New node type.
+    /// New node type: task, decision or milestone.
     #[serde(rename = "type")]
     ty: Option<TypeArg>,
-    /// New status: `open`, `in_progress`, `done`, or `cancelled`.
+    /// New status: open, in_progress, done or cancelled.
     status: Option<StatusArg>,
     /// Replacement dependency ids.
     deps: Option<Vec<String>>,
@@ -264,8 +289,9 @@ impl UpdateParams {
     }
 }
 
-/// One new todo of `todograph_split` on the tool wire.
+/// One remaining part of a `todograph_split`.
 #[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 #[serde(deny_unknown_fields)]
 struct NewTodoArg {
     /// New todo id. Omit to auto-generate `<original>-2`, `<original>-3`, ….
@@ -304,11 +330,11 @@ impl SplitParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListParams {
-    /// Statuses to include. Empty lists active todos (`open` and `in_progress`).
+    /// Statuses to list: open, in_progress, done or cancelled. Default: open and in_progress.
     statuses: Option<Vec<StatusArg>>,
     /// Todos must carry all of these tags.
     tags: Option<Vec<String>>,
-    /// Node type filter.
+    /// Only todos of this type: task, decision or milestone.
     #[serde(rename = "type")]
     ty: Option<TypeArg>,
     /// Assignee filter.
@@ -858,6 +884,67 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// Wire enums are plain strings in the schemas, so every argument is a quoted JSON value.
+    #[test]
+    fn tool_schemas_use_plain_types_only() {
+        let tools = TodographServer::tool_router().list_all();
+        for tool in &tools {
+            let schema = Value::Object(tool.input_schema.as_ref().clone()).to_string();
+            for keyword in ["\"$defs\"", "\"$ref\"", "\"anyOf\"", "\"enum\""] {
+                assert!(
+                    !schema.contains(keyword),
+                    "{} has {keyword}: {schema}",
+                    tool.name
+                );
+            }
+        }
+
+        let param = |tool: &str, param: &str| {
+            let tool = tools
+                .iter()
+                .find(|listed| listed.name == tool)
+                .expect("tool exists");
+            Value::Object(tool.input_schema.as_ref().clone())["properties"][param].clone()
+        };
+        assert_eq!(
+            param("todograph_create", "type"),
+            json!({
+                "description": "Node type: task, decision or milestone.",
+                "type": ["string", "null"],
+            })
+        );
+        assert_eq!(
+            param("todograph_list", "statuses"),
+            json!({
+                "description": "Statuses to list: open, in_progress, done or cancelled. Default: \
+                                open and in_progress.",
+                "items": {"type": "string"},
+                "type": ["array", "null"],
+            })
+        );
+        assert_eq!(
+            param("todograph_split", "new"),
+            json!({
+                "description": "The remaining work, in order; each new todo depends on the \
+                                previous one.",
+                "items": {
+                    "additionalProperties": false,
+                    "description": "One remaining part of a `todograph_split`.",
+                    "properties": {
+                        "description": {"description": "One-line summary.", "type": "string"},
+                        "id": {
+                            "description": "New todo id; omit to generate one.",
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "required": ["description"],
+                    "type": "object",
+                },
+                "type": "array",
+            })
+        );
     }
 
     #[test]

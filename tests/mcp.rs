@@ -200,6 +200,7 @@ fn await_list(
 #[test]
 fn stdio_session_handshake_tools_and_errors() {
     let project = workspace();
+    let store_dir = project.path().join(".agents/todograph");
     let mut session = Session::spawn(project.path());
     let mut id = handshake(&mut session);
 
@@ -219,6 +220,16 @@ fn stdio_session_handshake_tools_and_errors() {
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(tool["inputSchema"].get("properties").is_some(), "{tool}");
+        // Wire enums are plain strings: no schema keyword a client may turn into an unquoted
+        // value.
+        let schema = tool["inputSchema"].to_string();
+        for keyword in ["\"$defs\"", "\"$ref\"", "\"anyOf\"", "\"enum\""] {
+            assert!(
+                !schema.contains(keyword),
+                "{} has {keyword}: {schema}",
+                tool["name"]
+            );
+        }
     }
 
     // Unknown tools are JSON-RPC method-not-found errors.
@@ -252,6 +263,38 @@ fn stdio_session_handshake_tools_and_errors() {
     id += 1;
     assert_eq!(response["result"]["isError"], false, "{response}");
     assert!(text(&response).contains("Created probe"), "{response}");
+
+    // A node type and a multi-line body pass through the wire.
+    let response = session.call(
+        id,
+        "todograph_create",
+        &json!({
+            "id": "typed",
+            "description": "typed probe",
+            "type": "decision",
+            "body": "# Notes\n\n- first\n- second",
+        }),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let file = std::fs::read_to_string(store_dir.join("typed.md")).expect("typed.md");
+    assert!(file.contains("\ntype: decision\n"), "{file}");
+    assert!(
+        file.ends_with("---\n# Notes\n\n- first\n- second"),
+        "{file}"
+    );
+    // The type is validated on the server.
+    let response = session.call(
+        id,
+        "todograph_create",
+        &json!({"id": "bad", "description": "d", "type": "epic"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        text(&response).contains("unknown variant `epic`"),
+        "{response}"
+    );
 
     session.send(&json!({"jsonrpc": "2.0", "id": id, "method": "ping"}));
     session.expect_response(id, RECV);
