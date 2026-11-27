@@ -2,11 +2,18 @@
 
 todograph is a local-first task manager for humans and AI coding agents. Tasks are plain Markdown files with YAML frontmatter in `.agents/todograph/`, forming a single flat dependency graph. todograph indexes the frontmatter, computes which tasks are ready, and renders the graph in LLM-friendly formats. It ships two frontends over the same store: a CLI and a stdio MCP server. Setup in AI clients is manual by you; todograph never edits anything outside `.agents/todograph/`.
 
+## Installation
+
+Choose **any** of these:
+
+- Use [bpm](https://github.com/lxl66566/bpm): `bpm i https://github.com/lxl66566/todograph`
+- Use cargo-binstall: `cargo binstall todograph`
+- Install via [Github Releases](https://github.com/lxl66566/todograph/releases) manually.
+- For NixOS user, use my [NUR](https://github.com/lxl66566/NUR).
+
 ## Quick start
 
-Install via [Github Releases](https://github.com/lxl66566/todograph/releases).
-
-```
+```sh
 todograph init
 todograph create parser-api --description "Write the frontmatter parsing API" --priority 1
 todograph create parser-tests --description "Cover the parser with roundtrip tests" --deps parser-api --tags testing
@@ -82,7 +89,7 @@ Writes through the CLI and MCP are strict: `create` and `update` reject cycles a
 }
 ```
 
-When serving MCP, stdout carries only JSON-RPC frames; logs go to stderr. A file watcher reloads changed files incrementally, so manual edits appear without a restart. The server starts without an initialized workspace: `todograph_list` and `todograph_graph` then name the missing directory, `todograph_create` returns `not_initialized` until `todograph init` ran, and the running session picks the workspace up once it exists. Tool input schemas use plain JSON types only; `type`, `status`, `rank` and `format` take plain strings, which some clients could not send as enum values.
+When serving MCP, a file watcher reloads changed files incrementally, so manual edits appear without a restart. The initialization needs cli anyway: `todograph init`.
 
 ## Safety
 
