@@ -143,9 +143,9 @@ fn priority_from_level(level: u8) -> Result<Priority, StoreError> {
 struct GraphParams {
     /// `wave` (default), `mermaid` or `json`.
     format: Option<FormatArg>,
-    /// Limit the graph to this todo plus its dependencies and dependents.
+    /// Limit the graph to this todo, its dependencies and its dependents.
     focus: Option<String>,
-    /// Maximum number of waves to render.
+    /// Render at most the first N waves.
     max_waves: Option<usize>,
     /// Render every todo instead of the head of the graph.
     full: Option<bool>,
@@ -165,13 +165,13 @@ impl GraphParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PickParams {
-    /// Maximum number of todos to pick.
+    /// Maximum number of todos to pick (default 1).
     n: Option<usize>,
     /// `priority` (default) or `dependents`.
     rank: Option<RankArg>,
-    /// Include ready `milestone` nodes.
+    /// Also pick ready milestones.
     include_milestones: Option<bool>,
-    /// Set picked todos to `in_progress`.
+    /// Set picked todos to in_progress (default true).
     claim: Option<bool>,
 }
 
@@ -197,11 +197,11 @@ struct IdsParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateParams {
-    /// New todo id, `[a-z0-9_-]{1,64}`.
+    /// Todo id: `a-z`, `0-9`, `_` and `-`, at most 64 chars.
     id: String,
-    /// One-line description.
+    /// One-line summary.
     description: String,
-    /// Priority level 0..=3, 0 is highest. Defaults to the workspace default.
+    /// 0 (highest) to 3; defaults to the workspace default.
     priority: Option<u8>,
     /// Node type: task, decision or milestone.
     #[serde(rename = "type")]
@@ -214,7 +214,7 @@ struct CreateParams {
     tags: Vec<String>,
     /// Assignee.
     assignee: Option<String>,
-    /// Initial markdown body.
+    /// Markdown body.
     body: Option<String>,
 }
 
@@ -238,25 +238,25 @@ impl CreateParams {
 struct UpdateParams {
     /// Todo id.
     id: String,
-    /// New description.
+    /// New one-line summary.
     description: Option<String>,
-    /// New priority level 0..=3.
+    /// New priority, 0 (highest) to 3.
     priority: Option<u8>,
     /// New node type: task, decision or milestone.
     #[serde(rename = "type")]
     ty: Option<TypeArg>,
     /// New status: open, in_progress, done or cancelled.
     status: Option<StatusArg>,
-    /// Replacement dependency ids.
+    /// New dependency ids, replacing the list.
     deps: Option<Vec<String>>,
-    /// Replacement tags.
+    /// New tags, replacing the list.
     tags: Option<Vec<String>>,
-    /// New assignee. Omit it to keep the current value.
+    /// New assignee.
     assignee: Option<String>,
-    /// Remove the assignee. Mutually exclusive with `assignee`.
+    /// Remove the assignee.
     #[serde(default)]
     clear_assignee: bool,
-    /// Replacement markdown body.
+    /// New markdown body, replacing the old one.
     body: Option<String>,
 }
 
@@ -294,9 +294,9 @@ impl UpdateParams {
 #[schemars(inline)]
 #[serde(deny_unknown_fields)]
 struct NewTodoArg {
-    /// New todo id. Omit to auto-generate `<original>-2`, `<original>-3`, ….
+    /// New todo id; omit to generate one.
     id: Option<String>,
-    /// One-line description.
+    /// One-line summary.
     description: String,
 }
 
@@ -305,9 +305,9 @@ struct NewTodoArg {
 struct SplitParams {
     /// Todo id to split; it becomes the done part.
     id: String,
-    /// New description of the done part. Omit to keep the stored description.
+    /// New description of the done part.
     keep: Option<String>,
-    /// The new todos, in chain order; each depends on the previous one.
+    /// The remaining work, in order; each new todo depends on the previous one.
     new: Vec<NewTodoArg>,
 }
 
@@ -332,14 +332,14 @@ impl SplitParams {
 struct ListParams {
     /// Statuses to list: open, in_progress, done or cancelled. Default: open and in_progress.
     statuses: Option<Vec<StatusArg>>,
-    /// Todos must carry all of these tags.
+    /// Only todos carrying all of these tags.
     tags: Option<Vec<String>>,
     /// Only todos of this type: task, decision or milestone.
     #[serde(rename = "type")]
     ty: Option<TypeArg>,
-    /// Assignee filter.
+    /// Only todos assigned to this name.
     assignee: Option<String>,
-    /// Maximum number of todos to return; omit it or set 0 for all of them.
+    /// Maximum number of todos; default: all of them.
     limit: Option<usize>,
 }
 
@@ -380,7 +380,7 @@ fn render_diagnostics(diagnostics: &[Diagnostic]) -> String {
 
 fn render_pick(picked: &[PickedTodo]) -> String {
     if picked.is_empty() {
-        return "No ready todos.".to_owned();
+        return "No ready todos.\n".to_owned();
     }
     let mut out = String::new();
     for item in picked {
@@ -565,7 +565,7 @@ fn to_result<T>(
 }
 
 /// Renders a mutation result the CLI way: the outcome text, plus the reminder to run
-/// `todograph doctor` when the workspace has diagnostics. Errors pass through untouched.
+/// `todograph_doctor` when the workspace has diagnostics. Errors pass through untouched.
 /// `issues` is the number of diagnostics after the mutation ran.
 fn mutation_result<T>(
     issues: usize,
@@ -578,7 +578,7 @@ fn mutation_result<T>(
             if issues > 0 {
                 let _ = writeln!(
                     text,
-                    "{issues} issue(s) in the workspace; run `todograph doctor`"
+                    "{issues} issue(s) in the workspace; run `todograph_doctor`"
                 );
             }
             ok(text)
@@ -636,10 +636,7 @@ impl TodographServer {
         })
     }
 
-    #[tool(
-        description = "Pick up to n ready tasks (default 1) and claim them as in_progress; rank \
-                       by priority (default) or dependents."
-    )]
+    #[tool(description = "Claim up to n ready tasks as in_progress, best first.")]
     fn todograph_pick(&self, Parameters(params): Parameters<PickParams>) -> CallToolResult {
         self.with(|store| {
             let picked = store.pick(&params.into_input());
@@ -657,10 +654,7 @@ impl TodographServer {
         })
     }
 
-    #[tool(
-        description = "Mark todos done and report the tasks, decisions and milestones this \
-                       unlocks."
-    )]
+    #[tool(description = "Mark todos done; reports what they unlock.")]
     fn todograph_done(&self, Parameters(params): Parameters<IdsParams>) -> CallToolResult {
         self.with(|store| {
             let done = store.done(&params.ids);
@@ -668,12 +662,12 @@ impl TodographServer {
         })
     }
 
-    #[tool(description = "Show the frontmatter and markdown body of todos.")]
+    #[tool(description = "Show the frontmatter and body of todos.")]
     fn todograph_show(&self, Parameters(params): Parameters<IdsParams>) -> CallToolResult {
         self.with(|store| to_result(store.show(&params.ids), |shown| render_show(shown)))
     }
 
-    #[tool(description = "Create a new todo.")]
+    #[tool(description = "Create a todo.")]
     fn todograph_create(&self, Parameters(params): Parameters<CreateParams>) -> CallToolResult {
         let input = match params.into_input() {
             Ok(input) => input,
@@ -692,10 +686,7 @@ impl TodographServer {
         })
     }
 
-    #[tool(
-        description = "Patch a todo's metadata or body; omit a field to keep it, set \
-                       clear_assignee to true to remove the assignee."
-    )]
+    #[tool(description = "Patch a todo; omitted fields stay as they are.")]
     fn todograph_update(&self, Parameters(params): Parameters<UpdateParams>) -> CallToolResult {
         let id = params.id.clone();
         let input = match params.into_input() {
@@ -709,8 +700,8 @@ impl TodographServer {
     }
 
     #[tool(
-        description = "Split an active todo: the finished part becomes done and a chain of new \
-                       todos continues the work; dependents are re-wired to the chain's last node."
+        description = "Split a todo: the finished part becomes done and new chained todos hold \
+                       the rest."
     )]
     fn todograph_split(&self, Parameters(params): Parameters<SplitParams>) -> CallToolResult {
         let id = params.id.clone();
@@ -721,10 +712,7 @@ impl TodographServer {
         })
     }
 
-    #[tool(
-        description = "List todos, the active ones (open, in_progress) by default; limit caps the \
-                       result and reports how many more matched."
-    )]
+    #[tool(description = "List todos by status, tag, type or assignee, one line each.")]
     fn todograph_list(&self, Parameters(params): Parameters<ListParams>) -> CallToolResult {
         self.with(|store| {
             if let Some(note) = uninitialized(store) {
@@ -734,7 +722,7 @@ impl TodographServer {
         })
     }
 
-    #[tool(description = "List workspace problems with concrete fix hints.")]
+    #[tool(description = "List workspace problems with fix hints.")]
     fn todograph_doctor(&self) -> CallToolResult {
         let diagnostics = self.with(|store| store.diagnostics().to_vec());
         ok(render_doctor(&diagnostics))
@@ -1120,7 +1108,7 @@ mod tests {
             }]),
             "- a (P2): Write parser [unblocks 2]\n"
         );
-        assert_eq!(render_pick(&[]), "No ready todos.");
+        assert_eq!(render_pick(&[]), "No ready todos.\n");
 
         assert_eq!(
             render_unpick(&UnpickOutcome::default()),

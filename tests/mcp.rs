@@ -204,7 +204,7 @@ fn stdio_session_handshake_tools_and_errors() {
     let mut session = Session::spawn(project.path());
     let mut id = handshake(&mut session);
 
-    // All nine tools are listed with object schemas.
+    // All ten tools are listed with object schemas.
     session.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}));
     let listed = session.expect_response(id, RECV);
     id += 1;
@@ -511,7 +511,8 @@ fn manual_edits_do_not_block_and_live_recovery_unlocks_downstream() {
 
 #[test]
 fn mutations_carry_the_issue_reminder_and_skips_are_echoed() {
-    const REMINDER: &str = "1 issue(s) in the workspace; run `todograph doctor`";
+    // The reminder names the MCP tool, as every mutation result does.
+    const REMINDER: &str = "1 issue(s) in the workspace; run `todograph_doctor`";
 
     let project = workspace();
     let mut session = Session::spawn(project.path());
