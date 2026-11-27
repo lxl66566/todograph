@@ -1,16 +1,32 @@
 [package]
-name         = "xxx"
+name         = "todograph"
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.85"
-description  = "xxx"
-repository   = "https://github.com/lxl66566/xxx"
+rust-version = "1.91"
+description  = "Mini local-first todo dependency graph (DAG) manager for AI agents"
+repository   = "https://github.com/lxl66566/todograph"
 license      = "MIT OR Apache-2.0"
-keywords     = ["xxx"]
-categories   = ["xxx"]
+keywords     = ["cli", "dag", "mcp", "task", "todo"]
+categories   = ["command-line-utilities", "development-tools"]
 include      = ["/CHANGELOG.md", "/LICENSE-*", "/README.md", "/benches/**", "/src/**", "/tests/**"]
 
 [dependencies]
+clap               = { version = "4.6.10", features = ["derive"] }
+jiff               = { version = "1", features = ["serde"] }
+notify             = "9.0.0"
+rmcp               = { version = "3.12.0", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars           = "1"
+serde              = { version = "1", features = ["derive"] }
+serde_json         = "1.0.154"
+serde_norway       = "0.9"
+thiserror          = "2"
+tokio              = { version = "1", features = ["io-std", "macros", "rt", "time"] }
+toml               = "1.2.3"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [dev-dependencies.cargo-husky]
 version          = "1"
@@ -31,9 +47,8 @@ wildcard_imports        = "allow"
 unsafe_code           = "allow"
 unused_qualifications = "warn"
 
-# If you are building bin target, uncomment this
-# [profile.release]
-# lto       = true
-# opt-level = "s"
-# panic     = "abort"
-# strip     = true
+[profile.release]
+opt-level = "s"
+strip     = true
+lto       = true
+panic     = "abort"
