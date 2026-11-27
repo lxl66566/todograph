@@ -562,22 +562,70 @@ fn mutations_carry_the_issue_reminder_and_skips_are_echoed() {
 }
 
 #[test]
-fn mcp_requires_an_initialized_workspace() {
+fn mcp_starts_without_a_workspace_and_follows_init() {
     let parent = tempfile::tempdir().expect("tempdir");
     let missing = parent.path().join("no-such-workspace");
-    let output = Command::new(env!("CARGO_BIN_EXE_todograph"))
-        .arg("mcp")
-        .arg("--dir")
-        .arg(&missing)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run todograph mcp");
-    assert!(!output.status.success(), "exit status: {output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("not an initialized workspace"),
-        "stderr: {stderr}"
+    let workspace = missing.join(".agents/todograph");
+    let mut session = Session::spawn(&missing);
+    let mut id = handshake(&mut session);
+
+    // Reads answer without a workspace and name the missing directory.
+    let response = session.call(id, "todograph_list", &json!({}));
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(
+        text(&response),
+        format!(
+            "`{}` is not an initialized workspace (run `todograph init`)\n",
+            workspace.display()
+        )
     );
+    let response = session.call(id, "todograph_graph", &json!({}));
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(
+        text(&response).contains("not an initialized workspace"),
+        "{response}"
+    );
+    let response = session.call(id, "todograph_doctor", &json!({}));
+    id += 1;
+    assert!(
+        text(&response).contains("Run `todograph init`"),
+        "{response}"
+    );
+
+    // Nothing is written before the workspace exists.
+    let response = session.call(
+        id,
+        "todograph_create",
+        &json!({"id": "a", "description": "work"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        text(&response).starts_with("not_initialized: "),
+        "{}",
+        text(&response)
+    );
+    assert!(
+        !missing.join(".agents").exists(),
+        "a rejected write reached disk"
+    );
+
+    // An `init` that ran meanwhile is followed without a restart.
+    GraphStore::init(&workspace).expect("init workspace");
+    await_list(&mut session, &mut id, LIVE, |listing| {
+        listing == "No todos."
+    });
+    let response = session.call(
+        id,
+        "todograph_create",
+        &json!({"id": "a", "description": "work"}),
+    );
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(workspace.join("a.md").is_file());
+
+    session.assert_stdout_pure();
 }
 
 #[test]

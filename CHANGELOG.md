@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file. The format is b
 ## Unreleased
 
 - `graph` renders the head of the graph by default, the first 30 todos in wave order, and counts the rest; `--full` (`full` over MCP) renders every todo. Empty sections are left out of the wave output, and the JSON format reports `hidden_nodes`.
+- The MCP server starts without an initialized workspace: reads name the missing directory, `create` returns `not_initialized` until `todograph init` ran, and the running session follows the directory once it exists.
 
 ## v0.1.0
 

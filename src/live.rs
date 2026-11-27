@@ -3,8 +3,9 @@
 //! [`LiveStore`] wraps the store in a mutex and applies debounced change batches from the
 //! directory watcher incrementally. A background thread checks the watcher: when it ended by
 //! itself (directory gone, events lost, backend failure, callback panic) the store is reloaded
-//! fully and the watcher respawned. Consumers that need no live updates (one-shot CLI runs)
-//! use [`GraphStore`] directly.
+//! fully and the watcher respawned. A directory that does not exist yet is followed the same way
+//! once it appears. Consumers that need no live updates (one-shot CLI runs) use [`GraphStore`]
+//! directly.
 
 use std::{
     path::{Path, PathBuf},
@@ -31,8 +32,6 @@ pub const DEFAULT_POLL: Duration = Duration::from_millis(250);
 pub enum LiveError {
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Watch(#[from] watcher::WatchError),
     #[error("cannot start the live-reload thread: {0}")]
     ThreadSpawn(#[source] std::io::Error),
 }
@@ -73,28 +72,26 @@ impl LiveStore {
 
     /// Loads `dir` and follows it: `debounce` is the watcher's quiet period between change
     /// batches, `poll` the interval for checking the watcher and for retrying a full reload or
-    /// a respawn while the directory is gone.
+    /// a respawn while the directory is gone. A `dir` that does not exist yet starts an empty
+    /// store, which the retries load once it appears.
     ///
     /// # Errors
     ///
-    /// [`LiveError::Store`] when `dir` cannot be loaded, [`LiveError::Watch`] when the watcher
-    /// cannot start, [`LiveError::ThreadSpawn`] when the background thread cannot start.
+    /// [`LiveError::Store`] when an existing `dir` cannot be loaded,
+    /// [`LiveError::ThreadSpawn`] when the background thread cannot start.
     pub fn start_with(dir: &Path, debounce: Duration, poll: Duration) -> Result<Self, LiveError> {
         // The store, the recovery thread and the watcher must agree on one path, also when the
         // working directory changes underneath them.
         let dir: PathBuf = std::path::absolute(dir).map_err(StoreError::Io)?;
-        let store = Arc::new(Mutex::new(GraphStore::load(&dir)?));
-        let handle = watcher::spawn(&dir, debounce, {
-            let store = Arc::clone(&store);
-            move |batch| apply_batch(&store, &batch)
-        })?;
+        let store = Arc::new(Mutex::new(GraphStore::open(&dir)?));
+        let handle = spawn_watcher(&dir, debounce, &store);
         let (control, shutdown) = mpsc::channel::<Signal>();
         let thread = thread::Builder::new()
             .name("todograph-live".into())
             .spawn({
                 let dir = dir.clone();
                 let store = Arc::clone(&store);
-                move || recover_loop(&dir, debounce, poll, &store, &shutdown, Some(handle))
+                move || recover_loop(&dir, debounce, poll, &store, &shutdown, handle)
             })
             .map_err(LiveError::ThreadSpawn)?;
         Ok(Self {
@@ -147,7 +144,8 @@ impl Drop for LiveStore {
 
 /// Checks the watcher every `poll`; once it ended by itself, reloads the store fully and
 /// respawns it. The previous store state survives while the directory is gone: the reload
-/// fails and both are retried on the next tick.
+/// fails and both are retried on the next tick. A store started without its directory is empty,
+/// and the same retries load it once the directory appears.
 fn recover_loop(
     dir: &Path,
     debounce: Duration,
@@ -177,8 +175,8 @@ fn recover_loop(
     // Dropping the handle stops the watcher and joins its thread.
 }
 
-/// Starts a watcher that feeds batches into the store; `None` when the backend refuses, which
-/// the next check retries.
+/// Starts a watcher that feeds batches into the store; `None` while `dir` is missing or the
+/// backend refuses it, which the next check retries.
 fn spawn_watcher(
     dir: &Path,
     debounce: Duration,

@@ -561,6 +561,17 @@ fn mutation_result<T>(
     }
 }
 
+/// The result of `graph` and `list` over a directory that does not exist yet; `None` once the
+/// workspace is initialized.
+fn uninitialized(store: &GraphStore) -> Option<String> {
+    (!store.is_initialized()).then(|| {
+        format!(
+            "{}\n",
+            StoreError::NotInitialized(store.dir().to_path_buf())
+        )
+    })
+}
+
 /// MCP server state: the live store behind its own mutex.
 pub struct TodographServer {
     live: LiveStore,
@@ -591,7 +602,12 @@ impl TodographServer {
                        cycles, milestones."
     )]
     fn todograph_graph(&self, Parameters(params): Parameters<GraphParams>) -> CallToolResult {
-        self.with(|store| to_result(store.graph(&params.into_input()), render_graph))
+        self.with(|store| {
+            if let Some(note) = uninitialized(store) {
+                return ok(note);
+            }
+            to_result(store.graph(&params.into_input()), render_graph)
+        })
     }
 
     #[tool(
@@ -684,8 +700,12 @@ impl TodographServer {
                        result and reports how many more matched."
     )]
     fn todograph_list(&self, Parameters(params): Parameters<ListParams>) -> CallToolResult {
-        let outcome = self.with(|store| store.list(&params.into_filter()));
-        ok(render_list(&outcome))
+        self.with(|store| {
+            if let Some(note) = uninitialized(store) {
+                return ok(note);
+            }
+            ok(render_list(&store.list(&params.into_filter())))
+        })
     }
 
     #[tool(description = "List workspace problems with concrete fix hints.")]
@@ -752,25 +772,25 @@ impl From<rmcp::service::ServerInitializeError> for McpError {
 }
 
 /// The `.agents/todograph` directory of the workspace, like the CLI's `--dir`: the one under
-/// `Some(project)`, else the nearest one above `start`. Nothing found is `not_initialized`,
-/// whose message says to run `todograph init`.
-pub fn resolve_dir(start: &Path, dir: Option<&Path>) -> Result<PathBuf, StoreError> {
+/// `Some(project)`, else the nearest one above `start`, else the one `todograph init` creates
+/// under `start`.
+#[must_use]
+pub fn resolve_dir(start: &Path, dir: Option<&Path>) -> PathBuf {
     dir.map_or_else(
-        || {
-            store::find_workspace_dir(start)
-                .ok_or_else(|| StoreError::NotInitialized(start.to_path_buf()))
-        },
-        |project| Ok(project.join(".agents/todograph")),
+        || store::find_workspace_dir(start).unwrap_or_else(|| start.join(".agents/todograph")),
+        |project| project.join(".agents/todograph"),
     )
 }
 
 /// Runs the stdio MCP server until the client disconnects.
 ///
 /// The store follows its `.agents/todograph/` directory while the session runs: manual edits and
-/// watcher failures are picked up incrementally, with a full reload when the watcher dies.
+/// watcher failures are picked up incrementally, with a full reload when the watcher dies. The
+/// session needs no initialized workspace: it starts on a missing directory too, which it loads
+/// once `todograph init` creates it.
 pub async fn serve(dir: Option<&Path>) -> Result<(), McpError> {
     let start = std::env::current_dir().map_err(StoreError::from)?;
-    let dir = resolve_dir(&start, dir)?;
+    let dir = resolve_dir(&start, dir);
     let live = LiveStore::start(&dir)?;
     tracing::info!(dir = %dir.display(), "todograph mcp server ready");
     let service = TodographServer::new(live)
@@ -1131,13 +1151,33 @@ mod tests {
         std::fs::create_dir_all(&nested).expect("create nested dir");
         let empty = tempfile::tempdir().expect("tempdir without a workspace");
 
-        assert_eq!(resolve_dir(&nested, None).expect("walk up"), workspace);
+        assert_eq!(resolve_dir(&nested, None), workspace);
         // An explicit `--dir` is the project directory; no upward search happens.
+        assert_eq!(resolve_dir(&nested, Some(root.path())), workspace);
+        // Without a workspace above, the directory `init` would create under the start is used.
         assert_eq!(
-            resolve_dir(&nested, Some(root.path())).expect("project dir"),
-            workspace
+            resolve_dir(empty.path(), None),
+            empty.path().join(".agents/todograph")
         );
-        let err = resolve_dir(empty.path(), None).expect_err("no workspace above");
-        assert!(matches!(err, StoreError::NotInitialized(_)));
+    }
+
+    #[test]
+    fn reads_over_a_missing_directory_name_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join(".agents/todograph");
+        let store = GraphStore::open(&missing).expect("a missing directory opens");
+        assert!(!store.is_initialized());
+        let note = uninitialized(&store).expect("the directory is missing");
+        assert_eq!(
+            note,
+            format!("{}\n", StoreError::NotInitialized(missing.clone()))
+        );
+        assert_eq!(store.list(&ListFilter::default()), ListOutcome::default());
+        assert_eq!(store.diagnostics().len(), 1);
+
+        GraphStore::init(&missing).expect("init");
+        let store = GraphStore::open(&missing).expect("the directory exists");
+        assert!(store.is_initialized());
+        assert!(uninitialized(&store).is_none());
     }
 }

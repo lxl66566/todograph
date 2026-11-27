@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use todograph::{
     live::LiveStore,
     model::DiagnosticCode,
-    store::{GraphStore, ListFilter, ListedTodo},
+    store::{CreateInput, GraphStore, ListFilter, ListedTodo, StoreError},
 };
 
 /// Quiet period after which the watcher delivers a batch.
@@ -272,6 +272,39 @@ fn a_killed_directory_survives_and_recovers() {
 
     // The temporary root still gets cleaned up by `TempDir`.
     assert!(root.path().is_dir());
+    live.stop();
+}
+
+#[test]
+fn a_missing_directory_is_followed_once_it_exists() {
+    let root = TempDir::new().unwrap();
+    let todograph = root.path().join(".agents/todograph");
+    let live = start(&todograph);
+
+    // The store starts empty, and a write waits for the directory.
+    assert_eq!(ids(&live), Vec::<String>::new());
+    let err = live
+        .with(|store| {
+            store.create(CreateInput {
+                id: "a".to_owned(),
+                description: "a work".to_owned(),
+                ..CreateInput::default()
+            })
+        })
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotInitialized(_)));
+    assert!(!root.path().join(".agents").exists());
+
+    // An `init` and a todo file that appear later are picked up.
+    GraphStore::init(&todograph).unwrap();
+    write_md(&todograph, "a", &valid_md("a", ""));
+    assert!(
+        wait_until(|| ids(&live) == ["a"]),
+        "the directory was not followed: {:?}",
+        ids(&live)
+    );
+    assert!(problems(&live).is_empty(), "{:?}", problems(&live));
+
     live.stop();
 }
 

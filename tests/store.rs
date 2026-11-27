@@ -1048,6 +1048,46 @@ fn graph_renders_the_head_unless_full() {
 }
 
 #[test]
+fn a_missing_directory_opens_empty_and_create_waits_for_init() {
+    let dir = TempDir::new().unwrap();
+    let todograph = dir.path().join(".agents/todograph");
+    assert!(matches!(
+        GraphStore::load(&todograph).unwrap_err(),
+        StoreError::NotInitialized(_)
+    ));
+
+    // Reads answer as over an empty workspace and report the missing config.
+    let mut store = GraphStore::open(&todograph).unwrap();
+    assert!(!store.is_initialized());
+    assert_eq!(store.list(&ListFilter::default()).total, 0);
+    assert_eq!(codes(&store), [DiagnosticCode::MissingConfig]);
+    let GraphOutput::Wave(text) = store.graph(&GraphInput::default()).unwrap() else {
+        panic!("wave is the default format")
+    };
+    assert!(text.starts_with("# Summary\nopen: 0 |"), "{text}");
+
+    // Nothing is written before the workspace exists.
+    let err = store
+        .create(CreateInput {
+            id: "a".to_owned(),
+            description: "a work".to_owned(),
+            ..CreateInput::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotInitialized(_)));
+    assert_eq!(err.code(), "not_initialized");
+    assert!(!dir.path().join(".agents").exists());
+
+    // An `init` that ran meanwhile is picked up by the next write, config included.
+    GraphStore::init(&todograph).unwrap();
+    create(&mut store, "a");
+    assert!(store.is_initialized());
+    assert!(todograph.join("a.md").is_file());
+    assert_eq!(store.config().max_description_chars, 160);
+    assert_eq!(codes(&store), Vec::<DiagnosticCode>::new());
+}
+
+#[test]
 fn init_is_idempotent_and_find_locates_workspaces() {
     let dir = TempDir::new().unwrap();
     let todograph = dir.path().join(".agents/todograph");

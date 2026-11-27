@@ -383,6 +383,8 @@ struct FileEntry {
 #[derive(Debug)]
 pub struct GraphStore {
     dir: PathBuf,
+    /// `false` while `dir` does not exist: the store is empty and [`Self::create`] reloads first.
+    initialized: bool,
     config: Config,
     /// `MissingConfig` or `InvalidConfig`, when `config.toml` needs attention.
     config_diagnostic: Option<Diagnostic>,
@@ -417,20 +419,39 @@ impl GraphStore {
     ///
     /// [`StoreError::NotInitialized`] when `dir` is missing, otherwise only I/O.
     pub fn load(dir: &Path) -> Result<Self, StoreError> {
-        if !dir.is_dir() {
-            return Err(StoreError::NotInitialized(dir.to_owned()));
-        }
+        let store = Self::open(dir)?;
+        if store.initialized { Ok(store) } else { Err(StoreError::NotInitialized(dir.to_owned())) }
+    }
+
+    /// Loads `dir` like [`Self::load`], except that a missing `dir` gives an empty store: reads
+    /// answer as over an empty workspace and [`Self::create`] fails until the directory exists.
+    ///
+    /// # Errors
+    ///
+    /// Only I/O, when an existing `dir` cannot be read.
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
         let (config, config_diagnostic) = load_config(dir);
         let mut store = Self {
             dir: dir.to_owned(),
+            initialized: dir.is_dir(),
             config,
             config_diagnostic,
             files: BTreeMap::new(),
             dag: Dag::default(),
             diagnostics: Vec::new(),
         };
-        store.rescan_dir()?;
+        if store.initialized {
+            store.rescan_dir()?;
+        } else {
+            store.rebuild();
+        }
         Ok(store)
+    }
+
+    /// Whether `dir` existed when the store was loaded.
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     /// The `.agents/todograph` directory this store manages.
@@ -460,11 +481,16 @@ impl GraphStore {
     ///
     /// # Errors
     ///
+    /// [`StoreError::NotInitialized`] while `dir` does not exist,
     /// [`StoreError::InvalidId`] for the id and for dep ids that could never name a todo,
     /// [`StoreError::AlreadyExists`] (done and cancelled included),
     /// [`StoreError::DescriptionTooLong`] and self-dependencies or cycles
     /// ([`StoreError::Cycle`]). Nothing is written when an error is returned.
     pub fn create(&mut self, input: CreateInput) -> Result<TodoMeta, StoreError> {
+        // The directory may have appeared since the load, as after `todograph init`.
+        if !self.initialized {
+            self.reload_all()?;
+        }
         validate_id(&input.id)?;
         check_deps(&input.id, &input.deps)?;
         if self.file_path(&input.id).exists() || self.files.contains_key(&input.id) {
@@ -1282,17 +1308,7 @@ pub fn find_workspace_dir(start: &Path) -> Option<PathBuf> {
 fn load_config(dir: &Path) -> (Config, Option<Diagnostic>) {
     let path = dir.join(CONFIG_FILE);
     let Ok(text) = fs::read_to_string(&path) else {
-        return (
-            Config::default(),
-            Some(Diagnostic {
-                file: "config.toml".to_owned(),
-                severity: Severity::Warning,
-                code: DiagnosticCode::MissingConfig,
-                message: "config.toml is missing; workspace defaults are in effect".to_owned(),
-                fix_hint: "Run `todograph init` to create `.agents/todograph/config.toml`."
-                    .to_owned(),
-            }),
-        );
+        return (Config::default(), Some(missing_config()));
     };
     match toml::from_str(&text) {
         Ok(config) => (config, None),
@@ -1306,6 +1322,17 @@ fn load_config(dir: &Path) -> (Config, Option<Diagnostic>) {
                 fix_hint: format!("Fix the invalid TOML in `config.toml`: {err}."),
             }),
         ),
+    }
+}
+
+/// The warning of a workspace without `config.toml`, defaults in effect.
+fn missing_config() -> Diagnostic {
+    Diagnostic {
+        file: "config.toml".to_owned(),
+        severity: Severity::Warning,
+        code: DiagnosticCode::MissingConfig,
+        message: "config.toml is missing; workspace defaults are in effect".to_owned(),
+        fix_hint: "Run `todograph init` to create `.agents/todograph/config.toml`.".to_owned(),
     }
 }
 

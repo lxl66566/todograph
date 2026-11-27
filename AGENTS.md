@@ -80,6 +80,7 @@ Recognized YAML keys:
 ### Robustness & Self-Healing Rules
 
 - Never fail startup or abort queries due to malformed `.md` files.
+- The MCP server MUST start without an initialized workspace: reads answer as over an empty one and name the missing directory, `create` returns `not_initialized` until the directory exists, and the session follows the directory once `todograph init` creates it.
 - Collect parse errors, missing/unclosed frontmatter, invalid YAML, invalid enum values, ID/filename mismatches, over-length descriptions, dangling dependencies, and cycles into `Vec<Diagnostic>`.
 - Each `Diagnostic` must include `file`, `severity` (`error` | `warning`), `code`, `message`, and an actionable `fix_hint` so an LLM can repair the file directly.
 
