@@ -917,23 +917,30 @@ fn tie_breaker(a: &Candidate, b: &Candidate) -> Ordering {
 }
 
 impl Dag {
+    /// Nodes a rendering shows when it is limited to the head of the graph.
+    pub const HEAD_NODES: usize = 30;
+
     /// Markdown view for humans and LLMs.
     ///
     /// Sections: summary counts, critical path, in-progress items, every wave, cycles and the
-    /// nodes waiting for them, unlocked decisions and milestones with their progress. A node line
-    /// is `[P<n>] id - description` followed by `(key: values)` facts.
+    /// nodes waiting for them, unlocked decisions and milestones with their progress; an empty
+    /// section is left out. A node line is `[P<n>] id - description` followed by `(key: values)`
+    /// facts.
     ///
     /// `focus` keeps a node, its transitive dependencies and its transitive dependents. `max_waves`
-    /// keeps the first layers and reports how many are hidden; nodes without a wave stay. Returns
-    /// `None` when `focus` is not an active node.
+    /// keeps the first layers and reports how many are hidden; nodes without a wave stay.
+    /// `max_nodes` renders that many nodes from the head, in wave order, and counts the rest.
+    /// Counts and id lists always cover the whole scope. Returns `None` when `focus` is not an
+    /// active node.
     #[must_use]
     pub fn render_wave(
         &self,
         focus: Option<&str>,
         max_waves: Option<usize>,
+        max_nodes: Option<usize>,
         diagnostics: &[Diagnostic],
     ) -> Option<String> {
-        let view = self.view(focus, max_waves)?;
+        let view = self.view(focus, max_waves, max_nodes)?;
         Some(view.wave_text(diagnostics))
     }
 
@@ -942,8 +949,13 @@ impl Dag {
     /// Every node gets its type class (`decision`, `milestone`) and a status class
     /// (`in_progress`, `ready`, `blocked`), and every edge reads `dep --> dependent`.
     #[must_use]
-    pub fn render_mermaid(&self, focus: Option<&str>, max_waves: Option<usize>) -> Option<String> {
-        let view = self.view(focus, max_waves)?;
+    pub fn render_mermaid(
+        &self,
+        focus: Option<&str>,
+        max_waves: Option<usize>,
+        max_nodes: Option<usize>,
+    ) -> Option<String> {
+        let view = self.view(focus, max_waves, max_nodes)?;
         Some(view.mermaid_text())
     }
 
@@ -954,25 +966,31 @@ impl Dag {
         &self,
         focus: Option<&str>,
         max_waves: Option<usize>,
+        max_nodes: Option<usize>,
         diagnostics: &[Diagnostic],
     ) -> Option<serde_json::Value> {
-        let view = self.view(focus, max_waves)?;
+        let view = self.view(focus, max_waves, max_nodes)?;
         Some(serde_json::to_value(view.json(diagnostics)).expect("plain data always serializes"))
     }
 
     /// The part of the graph the renderers show; `None` when `focus` is not an active node.
-    fn view(&self, focus: Option<&str>, max_waves: Option<usize>) -> Option<View<'_>> {
+    fn view(
+        &self,
+        focus: Option<&str>,
+        max_waves: Option<usize>,
+        max_nodes: Option<usize>,
+    ) -> Option<View<'_>> {
         let focus = match focus {
             Some(id) => Some(self.position(id)?),
             None => None,
         };
-        let mut member = vec![false; self.nodes.len()];
+        let mut scope = vec![false; self.nodes.len()];
         match focus {
-            None => member.fill(true),
+            None => scope.fill(true),
             Some(focus) => {
-                member[focus] = true;
-                self.spread(focus, |node| &node.deps, &mut member);
-                self.spread(focus, |node| &node.dependents, &mut member);
+                scope[focus] = true;
+                self.spread(focus, |node| &node.deps, &mut scope);
+                self.spread(focus, |node| &node.dependents, &mut scope);
             },
         }
         let mut hidden_waves = 0;
@@ -982,18 +1000,29 @@ impl Dag {
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(index, node)| member[*index] && beyond(node))
+                .filter(|(index, node)| scope[*index] && beyond(node))
                 .filter_map(|(_, node)| node.wave)
                 .collect();
             hidden_waves = hidden.len();
             for (index, node) in self.nodes.iter().enumerate() {
                 if beyond(node) {
-                    member[index] = false;
+                    scope[index] = false;
                 }
             }
         }
+        let mut shown = vec![false; self.nodes.len()];
+        let mut left = max_nodes.unwrap_or(usize::MAX);
+        let mut hidden_nodes = 0;
+        for node in self.in_render_order(&scope) {
+            if left == 0 {
+                hidden_nodes += 1;
+            } else {
+                left -= 1;
+                shown[node] = true;
+            }
+        }
         let mut waves: Vec<(usize, Vec<usize>)> = Vec::new();
-        for node in self.nodes_in_wave_order().filter(|&node| member[node]) {
+        for node in self.nodes_in_wave_order().filter(|&node| shown[node]) {
             let wave = self.nodes[node]
                 .wave
                 .expect("nodes in wave order have a wave");
@@ -1002,15 +1031,26 @@ impl Dag {
                 _ => waves.push((wave, vec![node])),
             }
         }
-        let critical_path = self.longest_chain(&member);
+        let critical_path = self.longest_chain(&scope);
         Some(View {
             dag: self,
             focus,
-            member,
+            scope,
+            shown,
             waves,
             hidden_waves,
+            hidden_nodes,
             critical_path,
         })
+    }
+
+    /// Scope nodes in render order: by wave, then the ones without a wave by id.
+    fn in_render_order<'s>(&'s self, scope: &'s [bool]) -> impl Iterator<Item = usize> + 's {
+        let unwaved =
+            (0..self.nodes.len()).filter(|&node| scope[node] && self.nodes[node].wave.is_none());
+        self.nodes_in_wave_order()
+            .filter(|&node| scope[node])
+            .chain(unwaved)
     }
 
     /// Marks every node reachable from `start` through `neighbors`.
@@ -1026,18 +1066,6 @@ impl Dag {
             }
         }
     }
-}
-
-/// The part of the graph a renderer shows.
-struct View<'a> {
-    dag: &'a Dag,
-    focus: Option<usize>,
-    /// Membership by node index.
-    member: Vec<bool>,
-    /// `(layer index, member nodes)` for the layers that are rendered.
-    waves: Vec<(usize, Vec<usize>)>,
-    hidden_waves: usize,
-    critical_path: Vec<usize>,
 }
 
 /// Mermaid node classes. Type classes carry the border, status classes the fill, so a ready
@@ -1129,12 +1157,35 @@ struct JsonGraph<'a> {
     critical_path: Vec<&'a str>,
     in_progress: Vec<&'a str>,
     waves: Vec<JsonWave<'a>>,
+    /// Layers left out by `max_waves`.
     hidden_waves: usize,
+    /// Scope nodes left out by `max_nodes`.
+    hidden_nodes: usize,
     /// Closed dependency walks of the cycles that touch the view.
     cycles: Vec<Vec<&'a str>>,
     nodes: Vec<JsonNode<'a>>,
     edges: Vec<JsonEdge<'a>>,
     ready: ByType<&'a str>,
+}
+
+/// The part of the graph a renderer shows.
+struct View<'a> {
+    dag: &'a Dag,
+    focus: Option<usize>,
+    /// Scope membership by node index: every node the view is about.
+    scope: Vec<bool>,
+    /// The nodes rendered with their details: the scope in render order, up to the node limit.
+    shown: Vec<bool>,
+    /// `(layer index, shown nodes)` for the layers that are rendered.
+    waves: Vec<(usize, Vec<usize>)>,
+    hidden_waves: usize,
+    hidden_nodes: usize,
+    critical_path: Vec<usize>,
+}
+
+/// The line reporting the nodes a rendering left out; `None` when it shows all of them.
+fn hidden_note(hidden_nodes: usize) -> Option<String> {
+    (hidden_nodes > 0).then(|| format!("... and {hidden_nodes} more (`--full`)"))
 }
 
 impl<'a> View<'a> {
@@ -1146,11 +1197,18 @@ impl<'a> View<'a> {
         self.dag.nodes[index].meta.id.as_str()
     }
 
-    fn members(&self) -> impl Iterator<Item = usize> + '_ {
-        self.member
+    fn in_scope(&self) -> impl Iterator<Item = usize> + '_ {
+        self.scope
             .iter()
             .enumerate()
-            .filter_map(|(index, &is_member)| is_member.then_some(index))
+            .filter_map(|(index, &set)| set.then_some(index))
+    }
+
+    fn rendered(&self) -> impl Iterator<Item = usize> + '_ {
+        self.shown
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &set)| set.then_some(index))
     }
 
     /// Nodes in render order: by wave, then the ones without a wave by id.
@@ -1159,7 +1217,7 @@ impl<'a> View<'a> {
             .iter()
             .flat_map(|(_, nodes)| nodes.iter().copied())
             .chain(
-                self.members()
+                self.rendered()
                     .filter(|&node| self.node(node).wave.is_none()),
             )
     }
@@ -1179,11 +1237,11 @@ impl<'a> View<'a> {
             .join(", ")
     }
 
-    /// Cycles with at least one node in the view.
+    /// Cycles with at least one node in the scope.
     fn cycles(&self) -> impl Iterator<Item = &'a [String]> + '_ {
         self.dag.cycles.iter().map(Vec::as_slice).filter(|walk| {
             walk.iter()
-                .any(|id| self.dag.position(id).is_some_and(|node| self.member[node]))
+                .any(|id| self.dag.position(id).is_some_and(|node| self.scope[node]))
         })
     }
 
@@ -1198,7 +1256,7 @@ impl<'a> View<'a> {
         };
         // Under a focus only the closed todos the view refers to are counted.
         let mut closed: (BTreeSet<&str>, BTreeSet<&str>) = (BTreeSet::new(), BTreeSet::new());
-        for index in self.members() {
+        for index in self.in_scope() {
             let node = self.node(index);
             match node.meta.status {
                 TodoStatus::Open => {
@@ -1223,7 +1281,7 @@ impl<'a> View<'a> {
             summary.cancelled = closed.1.len();
             summary.diagnostics = diagnostics
                 .iter()
-                .filter(|diagnostic| self.is_member_file(&diagnostic.file))
+                .filter(|diagnostic| self.is_scope_file(&diagnostic.file))
                 .count();
         } else {
             summary.diagnostics = diagnostics.len();
@@ -1231,10 +1289,10 @@ impl<'a> View<'a> {
         summary
     }
 
-    /// Whether `file` names `<id>.md` for a node in the view.
-    fn is_member_file(&self, file: &str) -> bool {
+    /// Whether `file` names `<id>.md` for a node in the scope.
+    fn is_scope_file(&self, file: &str) -> bool {
         file.strip_suffix(".md")
-            .is_some_and(|id| self.dag.position(id).is_some_and(|node| self.member[node]))
+            .is_some_and(|id| self.dag.position(id).is_some_and(|node| self.scope[node]))
     }
 
     /// `[P<n>] id - description`, then `(in_progress)` and `(key: values)` facts.
@@ -1266,12 +1324,12 @@ impl<'a> View<'a> {
             .join(" ")
     }
 
-    /// A `# title (count)` section; `(none)` when empty.
+    /// A `# title (count)` section listing every node; nothing when empty.
     fn write_list(&self, out: &mut Vec<String>, title: &str, nodes: &[usize]) {
-        out.push(format!("# {title} ({})", nodes.len()));
         if nodes.is_empty() {
-            out.push("- (none)".to_owned());
+            return;
         }
+        out.push(format!("# {title} ({})", nodes.len()));
         for &node in nodes {
             out.push(format!("- {}", self.node_line(node)));
         }
@@ -1293,7 +1351,11 @@ impl<'a> View<'a> {
         out.push(parts.join(" | "));
     }
 
+    /// The rendered waves; nothing when there is no wave to show or to hide.
     fn write_waves(&self, out: &mut Vec<String>) {
+        if self.waves.is_empty() && self.hidden_waves == 0 {
+            return;
+        }
         let title = if self.hidden_waves > 0 {
             format!(
                 "# Waves ({} shown, {} hidden)",
@@ -1313,8 +1375,10 @@ impl<'a> View<'a> {
                 out.push(format!("- {}", self.node_line(node)));
             }
         }
+        out.extend(hidden_note(self.hidden_nodes));
     }
 
+    /// The cycles, then the rendered nodes waiting for them.
     fn write_cycles(&self, out: &mut Vec<String>) {
         let cycles: Vec<&[String]> = self.cycles().collect();
         if !cycles.is_empty() {
@@ -1324,12 +1388,10 @@ impl<'a> View<'a> {
             }
         }
         let behind: Vec<usize> = self
-            .members()
+            .rendered()
             .filter(|&node| self.node(node).wave.is_none() && !self.node(node).cyclic)
             .collect();
-        if !behind.is_empty() {
-            self.write_list(out, "Blocked by cycles", &behind);
-        }
+        self.write_list(out, "Blocked by cycles", &behind);
     }
 
     /// `done/total` over the distinct dependencies.
@@ -1350,14 +1412,14 @@ impl<'a> View<'a> {
 
     fn write_milestones(&self, out: &mut Vec<String>) {
         let milestones: Vec<usize> = self
-            .members()
+            .in_scope()
             .filter(|&node| self.node(node).meta.ty == TodoType::Milestone)
             .collect();
         let milestones = self.by_priority(milestones);
-        out.push(format!("# Milestones ({})", milestones.len()));
         if milestones.is_empty() {
-            out.push("- (none)".to_owned());
+            return;
         }
+        out.push(format!("# Milestones ({})", milestones.len()));
         for &node in &milestones {
             let state = if self.node(node).ready { ", ready for wrap-up" } else { "" };
             out.push(format!(
@@ -1370,22 +1432,24 @@ impl<'a> View<'a> {
 
     fn wave_text(&self, diagnostics: &[Diagnostic]) -> String {
         let in_progress: Vec<usize> = self
-            .members()
+            .in_scope()
             .filter(|&node| self.node(node).meta.status == TodoStatus::InProgress)
             .collect();
         let decisions: Vec<usize> = self
-            .members()
+            .in_scope()
             .filter(|&node| self.node(node).ready && self.node(node).meta.ty == TodoType::Decision)
             .collect();
         let mut out = Vec::new();
         self.write_summary(&mut out, diagnostics);
-        out.push(format!("# Critical path ({})", self.critical_path.len()));
         let path: Vec<&str> = self
             .critical_path
             .iter()
             .map(|&node| self.id(node))
             .collect();
-        out.push(if path.is_empty() { "- (none)".to_owned() } else { path.join(" -> ") });
+        if !path.is_empty() {
+            out.push(format!("# Critical path ({})", path.len()));
+            out.push(path.join(" -> "));
+        }
         self.write_list(&mut out, "In progress", &self.by_priority(in_progress));
         self.write_waves(&mut out);
         self.write_cycles(&mut out);
@@ -1416,7 +1480,7 @@ impl<'a> View<'a> {
         }
         for index in self.ordered() {
             for &dependent in &self.node(index).dependents {
-                if self.member[dependent] {
+                if self.shown[dependent] {
                     out.push(format!(
                         "{} --> {}",
                         self.mermaid_id(index),
@@ -1425,13 +1489,16 @@ impl<'a> View<'a> {
                 }
             }
         }
+        if let Some(note) = hidden_note(self.hidden_nodes) {
+            out.push(format!("%% {note}"));
+        }
         out.join("\n")
     }
 
-    /// Ready member ids by type.
+    /// Ready scope ids by type.
     fn ready_ids(&self) -> ByType<&'a str> {
         let mut ready = ByType::default();
-        for index in self.members().filter(|&node| self.node(node).ready) {
+        for index in self.in_scope().filter(|&node| self.node(node).ready) {
             ready.push(self.node(index).meta.ty, self.id(index));
         }
         ready
@@ -1467,7 +1534,7 @@ impl<'a> View<'a> {
             self.node(index)
                 .dependents
                 .iter()
-                .filter(|&&dependent| self.member[dependent])
+                .filter(|&&dependent| self.shown[dependent])
                 .map(move |&dependent| JsonEdge {
                     dep: self.id(index),
                     dependent: self.id(dependent),
@@ -1482,7 +1549,7 @@ impl<'a> View<'a> {
                 .map(|&node| self.id(node))
                 .collect(),
             in_progress: self
-                .members()
+                .in_scope()
                 .filter(|&node| self.node(node).meta.status == TodoStatus::InProgress)
                 .map(|node| self.id(node))
                 .collect(),
@@ -1495,11 +1562,12 @@ impl<'a> View<'a> {
                 })
                 .collect(),
             hidden_waves: self.hidden_waves,
+            hidden_nodes: self.hidden_nodes,
             cycles: self
                 .cycles()
                 .map(|walk| walk.iter().map(String::as_str).collect())
                 .collect(),
-            nodes: self.members().map(node_json).collect(),
+            nodes: self.rendered().map(node_json).collect(),
             edges: self.ordered().flat_map(edges).collect(),
             ready: self.ready_ids(),
         }
@@ -2002,7 +2070,9 @@ mod tests {
         ];
         let (dag, _) = Dag::build(metas);
 
-        let text = dag.render_wave(Some("c"), None, &[]).expect("c is active");
+        let text = dag
+            .render_wave(Some("c"), None, None, &[])
+            .expect("c is active");
         assert_eq!(
             text,
             concat!(
@@ -2011,8 +2081,6 @@ mod tests {
                  cyclic: 3 | diagnostics: 0\n",
                 "# Critical path (4)\n",
                 "a -> b -> c -> e\n",
-                "# In progress (0)\n",
-                "- (none)\n",
                 "# Waves (4)\n",
                 "## Wave 0\n",
                 "- [P2] a - task a\n",
@@ -2021,15 +2089,13 @@ mod tests {
                 "## Wave 2\n",
                 "- [P2] c - task c (blocked by: b)\n",
                 "## Wave 3\n",
-                "- [P2] e - task e (blocked by: c)\n",
-                "# Unlocked decisions (0)\n",
-                "- (none)\n",
-                "# Milestones (0)\n",
-                "- (none)",
+                "- [P2] e - task e (blocked by: c)",
             )
         );
 
-        let json = dag.render_json(Some("c"), None, &[]).expect("c is active");
+        let json = dag
+            .render_json(Some("c"), None, None, &[])
+            .expect("c is active");
         let node_ids: Vec<&str> = json["nodes"]
             .as_array()
             .expect("nodes is an array")
@@ -2039,7 +2105,9 @@ mod tests {
         assert_eq!(node_ids, ["a", "b", "c", "e"]);
         assert_eq!(json["focus"], "c");
         assert_eq!(json["summary"]["done"], 0);
-        let mermaid = dag.render_mermaid(Some("c"), None).expect("c is active");
+        let mermaid = dag
+            .render_mermaid(Some("c"), None, None)
+            .expect("c is active");
         let edges: Vec<&str> = mermaid
             .lines()
             .filter(|line| line.contains("-->"))
@@ -2047,25 +2115,131 @@ mod tests {
         assert_eq!(edges, ["a --> b", "b --> c", "c --> e"]);
 
         // `max_waves` keeps the first layers and counts the hidden ones.
-        let text = dag.render_wave(None, Some(1), &[]).expect("no focus");
+        let text = dag.render_wave(None, Some(1), None, &[]).expect("no focus");
         assert!(
             text.contains("# Waves (1 shown, 3 hidden)\n## Wave 0\n")
                 && !text.contains("## Wave 1"),
             "{text}"
         );
-        let text = dag.render_wave(None, Some(0), &[]).expect("no focus");
+        let text = dag.render_wave(None, Some(0), None, &[]).expect("no focus");
         assert!(
-            text.contains("# Waves (0 shown, 4 hidden)\n- (none)\n"),
+            text.ends_with("# Waves (0 shown, 4 hidden)\n- (none)"),
             "{text}"
         );
-        let json = dag.render_json(None, Some(1), &[]).expect("no focus");
+        let json = dag.render_json(None, Some(1), None, &[]).expect("no focus");
         assert_eq!(json["hidden_waves"], 3);
+        assert_eq!(json["hidden_nodes"], 0);
         assert_eq!(json["waves"], json!([{"wave": 0, "nodes": ["a", "u"]}]));
 
         // Only an active node can be focused.
-        assert!(dag.render_wave(Some("nope"), None, &[]).is_none());
-        assert!(dag.render_mermaid(Some("z"), None).is_none());
-        assert!(dag.render_json(Some("nope"), None, &[]).is_none());
+        assert!(dag.render_wave(Some("nope"), None, None, &[]).is_none());
+        assert!(dag.render_mermaid(Some("z"), None, None).is_none());
+        assert!(dag.render_json(Some("nope"), None, None, &[]).is_none());
+    }
+
+    #[test]
+    fn max_nodes_renders_the_head_and_counts_the_rest() {
+        // Waves [a1 a2 a3 d p], [b1 b2 b3], [c1], [m]; the cycle x -> y -> x holds z back.
+        let metas = vec![
+            todo("a1", &[]),
+            todo("a2", &[]),
+            todo("a3", &[]),
+            with_type("d", &[], TodoType::Decision),
+            with_status(todo("p", &[]), TodoStatus::InProgress),
+            todo("b1", &["a1"]),
+            todo("b2", &["a1"]),
+            todo("b3", &["a1"]),
+            todo("c1", &["b1", "b2", "b3"]),
+            with_type("m", &["c1"], TodoType::Milestone),
+            todo("x", &["y"]),
+            todo("y", &["x"]),
+            todo("z", &["x"]),
+        ];
+        let (dag, diagnostics) = Dag::build(metas);
+
+        // The first six nodes in render order get their lines; counts, cycles, gates and the
+        // critical path still cover the whole graph.
+        let text = dag
+            .render_wave(None, None, Some(6), &diagnostics)
+            .expect("no focus");
+        assert_eq!(
+            text,
+            concat!(
+                "# Summary\n",
+                "open: 12 | in_progress: 1 | done: 0 | cancelled: 0 | blocked or cyclic: 8 | \
+                 diagnostics: 1\n",
+                "# Critical path (4)\n",
+                "a1 -> b1 -> c1 -> m\n",
+                "# In progress (1)\n",
+                "- [P2] p - task p (in_progress)\n",
+                "# Waves (2)\n",
+                "## Wave 0\n",
+                "- [P2] a1 - task a1\n",
+                "- [P2] a2 - task a2\n",
+                "- [P2] a3 - task a3\n",
+                "- [P2] d - task d\n",
+                "- [P2] p - task p (in_progress)\n",
+                "## Wave 1\n",
+                "- [P2] b1 - task b1 (blocked by: a1)\n",
+                "... and 7 more (`--full`)\n",
+                "# Cycles (1)\n",
+                "- x -> y -> x\n",
+                "# Unlocked decisions (1)\n",
+                "- [P2] d - task d\n",
+                "# Milestones (1)\n",
+                "- [P2] m - task m (blocked by: c1) (0/1 deps done)",
+            )
+        );
+
+        let json = dag
+            .render_json(None, None, Some(6), &diagnostics)
+            .expect("no focus");
+        assert_eq!(json["hidden_nodes"], 7);
+        assert_eq!(json["hidden_waves"], 0);
+        assert_eq!(json["in_progress"], json!(["p"]));
+        assert_eq!(json["ready"]["decisions"], json!(["d"]));
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            json["waves"],
+            json!([
+                {"wave": 0, "nodes": ["a1", "a2", "a3", "d", "p"]},
+                {"wave": 1, "nodes": ["b1"]},
+            ])
+        );
+        assert_eq!(json["edges"], json!([{"dep": "a1", "dependent": "b1"}]));
+        let mermaid = dag.render_mermaid(None, None, Some(6)).expect("no focus");
+        let edges: Vec<&str> = mermaid
+            .lines()
+            .filter(|line| line.contains("-->"))
+            .collect();
+        assert_eq!(edges, ["a1 --> b1"]);
+        assert_eq!(
+            mermaid.lines().last(),
+            Some("%% ... and 7 more (`--full`)"),
+            "{mermaid}"
+        );
+
+        // Without a limit nothing is hidden; both cuts count separately.
+        let hidden = |max_waves, max_nodes| {
+            let json = dag
+                .render_json(None, max_waves, max_nodes, &diagnostics)
+                .expect("no focus");
+            let count = |key| json[key].as_u64().expect("a count");
+            (count("hidden_waves"), count("hidden_nodes"))
+        };
+        // `max_waves` of 2 leaves the first two waves and the nodes without a wave: eleven nodes.
+        assert_eq!(hidden(None, None), (0, 0));
+        assert_eq!(hidden(Some(2), None), (2, 0));
+        assert_eq!(hidden(None, Some(2)), (0, 11));
+        assert_eq!(hidden(Some(2), Some(2)), (2, 9));
+
+        // An empty graph is one summary line.
+        let (empty, _) = Dag::build(Vec::new());
+        assert_eq!(
+            empty.render_wave(None, None, None, &[]).expect("no focus"),
+            "# Summary\nopen: 0 | in_progress: 0 | done: 0 | cancelled: 0 | blocked or cyclic: 0 \
+             | diagnostics: 0"
+        );
     }
 
     #[test]
@@ -2094,7 +2268,8 @@ mod tests {
         let (dag, diagnostics) = Dag::build(metas.clone());
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
-            dag.render_wave(None, None, &diagnostics).expect("no focus"),
+            dag.render_wave(None, None, None, &diagnostics)
+                .expect("no focus"),
             concat!(
                 "# Summary\n",
                 "open: 6 | in_progress: 1 | done: 0 | cancelled: 0 | blocked or cyclic: 5 | \
@@ -2115,8 +2290,6 @@ mod tests {
                 "- [P0] store - task store (blocked by: dag, model, parser)\n",
                 "## Wave 3\n",
                 "- [P0] v1 - task v1 (blocked by: store)\n",
-                "# Unlocked decisions (0)\n",
-                "- (none)\n",
                 "# Milestones (1)\n",
                 "- [P0] v1 - task v1 (blocked by: store) (0/1 deps done)",
             )
@@ -2124,7 +2297,9 @@ mod tests {
 
         // Once `store` is done the milestone is ready in wave 0; the decision stays blocked.
         let (dag, diagnostics) = Dag::build(done(metas, &["store"]));
-        let text = dag.render_wave(None, None, &diagnostics).expect("no focus");
+        let text = dag
+            .render_wave(None, None, None, &diagnostics)
+            .expect("no focus");
         assert!(
             text.contains("done: 1 | cancelled: 0 |")
                 && text.contains("# Critical path (2)\nparser -> dag\n"),
@@ -2153,7 +2328,9 @@ mod tests {
             todo("x", &["a"]),
             todo("free", &[]),
         ]);
-        let text = dag.render_wave(None, None, &diagnostics).expect("no focus");
+        let text = dag
+            .render_wave(None, None, None, &diagnostics)
+            .expect("no focus");
         assert!(
             text.contains(concat!(
                 "# Waves (1)\n",
@@ -2162,7 +2339,7 @@ mod tests {
                 "# Cycles (1)\n",
                 "- a -> b -> a\n",
                 "# Blocked by cycles (1)\n",
-                "- [P2] x - task x (blocked by: a)\n",
+                "- [P2] x - task x (blocked by: a)",
             )),
             "{text}"
         );
@@ -2187,7 +2364,9 @@ mod tests {
             todo("loopy", &["loopy"]),
         ];
         let (dag, diagnostics) = Dag::build(metas);
-        let json = dag.render_json(None, None, &diagnostics).expect("no focus");
+        let json = dag
+            .render_json(None, None, None, &diagnostics)
+            .expect("no focus");
 
         assert_eq!(json["focus"], json!(null));
         assert_eq!(
@@ -2206,6 +2385,7 @@ mod tests {
             ])
         );
         assert_eq!(json["hidden_waves"], 0);
+        assert_eq!(json["hidden_nodes"], 0);
         assert_eq!(json["critical_path"], json!(["a", "b", "d"]));
         assert_eq!(json["in_progress"], json!(["docs"]));
         assert_eq!(json["cycles"], json!([["loopy", "loopy"]]));
@@ -2281,7 +2461,7 @@ mod tests {
         ];
         let (dag, _) = Dag::build(metas);
         assert_eq!(
-            dag.render_mermaid(None, None).expect("no focus"),
+            dag.render_mermaid(None, None, None).expect("no focus"),
             concat!(
                 "flowchart TD\n",
                 "classDef decision fill:#fff2cc,stroke:#d6b656,stroke-width:3px\n",

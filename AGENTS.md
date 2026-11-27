@@ -122,7 +122,7 @@ A node is ready/unlocked when `status == open`, it is not part of a cycle, and e
 Both CLI and MCP expose the same core operations:
 
 - `init` (CLI only): initialize `.agents/todograph/config.toml`.
-- `graph` / `todograph_graph`: render `wave` (default LLM-friendly topological layers + critical path), `mermaid`, or `json`; support `--focus <id>` and `--max-waves <n>`.
+- `graph` / `todograph_graph`: render `wave` (default LLM-friendly topological layers + critical path), `mermaid`, or `json`; support `--focus <id>` and `--max-waves <n>`. The default renders the head of the graph, the first 30 nodes in wave order, and counts the rest; `--full` / `full` renders every node. Counts and id lists always cover the whole scope.
 - `pick` / `todograph_pick`: batch pick & claim ready tasks.
 - `done` / `todograph_done`: mark one or more IDs done, returning newly unlocked downstream items.
 - `unpick` / `todograph_unpick`: release `in_progress` items back to `open`.

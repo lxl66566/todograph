@@ -58,7 +58,7 @@ Unknown keys are kept and re-emitted unchanged on rewrite; the Markdown body is 
 
 ## Graph behavior
 
-- `todograph graph` renders the active graph: `--format wave` (topological layers plus critical path), `mermaid` or `json`; `--focus <ID>` centers on one todo and its neighborhood, `--max-waves <N>` limits depth.
+- `todograph graph` renders the head of the active graph, the first 30 todos in wave order, and counts the rest; `--full` renders every todo. `--format wave` (default: topological layers plus critical path), `mermaid` or `json`; `--focus <ID>` centers on one todo and its neighborhood, `--max-waves <N>` limits depth.
 - A todo is **ready** when it is `open`, outside any dependency cycle, and every entry in `deps` refers to a `done` todo. Dependencies on `cancelled` todos warn; missing todos error.
 - **done** and **cancelled** todos stay on disk with their history and leave the active graph. `list` shows active items, filterable with `--status`, `--tag`, `--type` and `--assignee`, bounded by `--limit`; `--all` includes done and cancelled items (conflicts with `--status`). `show` prints any file in full.
 - **decision** todos gate human choices: surfaced when unlocked, never picked automatically; you mark them done once decided. **milestone** todos never auto-complete: when their deps are done they are highlighted as ready for wrap-up, and you complete them yourself.

@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+- `graph` renders the head of the graph by default, the first 30 todos in wave order, and counts the rest; `--full` (`full` over MCP) renders every todo. Empty sections are left out of the wave output, and the JSON format reports `hidden_nodes`.
+
 ## v0.1.0
 
 - Per-file Markdown storage: one todo per file under `.agents/todograph/`, with YAML frontmatter and a Markdown body.

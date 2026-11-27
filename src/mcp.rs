@@ -122,6 +122,8 @@ struct GraphParams {
     focus: Option<String>,
     /// Maximum number of waves to render.
     max_waves: Option<usize>,
+    /// Render every todo instead of the head of the graph.
+    full: Option<bool>,
 }
 
 impl GraphParams {
@@ -130,6 +132,7 @@ impl GraphParams {
             format: self.format.map_or(GraphFormat::Wave, Into::into),
             focus: self.focus,
             max_waves: self.max_waves,
+            full: self.full.unwrap_or(false),
         }
     }
 }
@@ -584,8 +587,8 @@ impl TodographServer {
 #[tool_router(router = tool_router)]
 impl TodographServer {
     #[tool(
-        description = "Render the todo DAG: topological waves with critical path (default), \
-                       mermaid, or json."
+        description = "Head of the todo DAG: ready and in-progress todos, what they block, \
+                       cycles, milestones."
     )]
     fn todograph_graph(&self, Parameters(params): Parameters<GraphParams>) -> CallToolResult {
         self.with(|store| to_result(store.graph(&params.into_input()), render_graph))
@@ -840,18 +843,20 @@ mod tests {
     #[test]
     fn tool_arguments_map_to_store_inputs() {
         let graph = params::<GraphParams>(json!({
-            "format": "mermaid", "focus": "a", "max_waves": 3
+            "format": "mermaid", "focus": "a", "max_waves": 3, "full": true
         }))
         .into_input();
         assert_eq!(graph, GraphInput {
             format: GraphFormat::Mermaid,
             focus: Some("a".to_owned()),
             max_waves: Some(3),
+            full: true,
         });
         assert_eq!(params::<GraphParams>(json!({})).into_input(), GraphInput {
             format: GraphFormat::Wave,
             focus: None,
             max_waves: None,
+            full: false,
         });
 
         let pick = params::<PickParams>(json!({

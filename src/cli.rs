@@ -366,6 +366,10 @@ pub struct GraphArgs {
     /// Render at most the first N waves
     #[arg(long, value_name = "N")]
     pub max_waves: Option<usize>,
+
+    /// Render every todo instead of the head of the graph
+    #[arg(long)]
+    pub full: bool,
 }
 
 impl GraphArgs {
@@ -375,6 +379,7 @@ impl GraphArgs {
             format: self.format,
             focus: self.focus.clone(),
             max_waves: self.max_waves,
+            full: self.full,
         }
     }
 }
@@ -1272,6 +1277,7 @@ mod tests {
             panic!("wrong subcommand");
         };
         assert_eq!(args.input(), GraphInput::default());
+        assert!(!args.input().full);
 
         let Command::Graph(args) = cli(&[
             "graph",
@@ -1281,6 +1287,7 @@ mod tests {
             "a",
             "--max-waves",
             "2",
+            "--full",
         ])
         .command
         else {
@@ -1290,6 +1297,7 @@ mod tests {
             format: GraphFormat::Mermaid,
             focus: Some("a".to_owned()),
             max_waves: Some(2),
+            full: true,
         });
     }
 

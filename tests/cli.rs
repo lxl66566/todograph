@@ -378,6 +378,39 @@ fn doctor_exits_one_and_json_carries_issue_count_on_errors() {
 }
 
 #[test]
+fn graph_renders_the_head_unless_full() {
+    let (project, workspace) = initialized();
+    for index in 0..35 {
+        let id = format!("t{index:02}");
+        fs::write(
+            workspace.join(format!("{id}.md")),
+            format!(
+                "---\nid: {id}\ndescription: {id} work\ncreated_at: \
+                 2025-01-01T00:00:00Z\nupdated_at: 2025-01-01T00:00:00Z\n---\n"
+            ),
+        )
+        .expect("write todo");
+    }
+
+    // The head is the first 30 nodes in wave order; the rest is counted.
+    let (code, stdout, stderr) = run_in(project.path(), &["graph"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("- [P2] t29 - t29 work\n"), "{stdout}");
+    assert!(!stdout.contains("t30"), "{stdout}");
+    assert!(stdout.ends_with("... and 5 more (`--full`)\n"), "{stdout}");
+
+    let (code, stdout, stderr) = run_in(project.path(), &["graph", "--full"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("- [P2] t34 - t34 work\n"), "{stdout}");
+    assert!(!stdout.contains("--full"), "{stdout}");
+
+    let json = run_json(project.path(), &["graph", "--format", "json"]);
+    assert_eq!(json["graph"]["hidden_nodes"], Value::from(5));
+    let json = run_json(project.path(), &["graph", "--format", "json", "--full"]);
+    assert_eq!(json["graph"]["hidden_nodes"], Value::from(0));
+}
+
+#[test]
 fn store_errors_exit_one_with_stable_codes() {
     // A directory without `.agents/todograph` is not a workspace.
     let project = tempfile::tempdir().expect("tempdir");

@@ -11,7 +11,7 @@ Setup is manual by design. Copy this skill into your agent setup (for example `~
 
 ## Working discipline
 
-1. Orient before working: run `graph` or `list` to see the active graph and the ready set. Read the frontmatter and body of the candidates with `show` before claiming anything.
+1. Orient before working: run `graph` to see the head of the DAG, the ready and in-progress todos with the waves behind them. It renders the first 30 todos and counts the rest; `graph --full` renders all of them. Read the frontmatter and body of the candidates with `show` before claiming anything.
 2. Claim at most a couple of items with `pick`. It marks them `in_progress` so parallel agents do not collide. Use `unpick` when you claimed something you will not finish.
 3. Do the claimed work, then mark it `done` early and often. Completing a todo unlocks its downstream dependencies; the command output lists what just became ready.
 4. Split as soon as a task turns out too big, or your context is nearly exhausted. `split` records the finished part as done, adds the remaining work as new nodes chained after it, and re-wires the original todo's downstream to the tail. Never finish a bloated task out of sunk cost.
@@ -29,8 +29,8 @@ Setup is manual by design. Copy this skill into your agent setup (for example `~
 CLI forms (MCP tool names map 1:1, `todograph_<command>`). The global flags `--json` (machine-readable output) and `--dir <path>` (workspace location) apply to every command:
 
 - `todograph init` — create `.agents/todograph/config.toml` in a fresh workspace.
-- `todograph graph [--format wave|mermaid|json] [--focus <id>] [--max-waves <n>]` — render the active graph; `wave` (default) prints topological layers plus the critical path.
-- `todograph list [--status <s>]... [--tag <t>]... [--type <t>] [--assignee <a>] [--all]` — filtered listing over active items; `--all` includes done and cancelled.
+- `todograph graph [--format wave|mermaid|json] [--focus <id>] [--max-waves <n>] [--full]` — render the head of the active graph, the first 30 todos in wave order, plus the critical path, cycles and milestones; `--full` renders every todo.
+- `todograph list [--status <s>]... [--tag <t>]... [--type <t>] [--assignee <a>] [--all]` — flat filtered listing, one line per todo; the way to find todos by tag, assignee, type or status, with `--all` including done and cancelled.
 - `todograph pick [--n <count>] [--rank priority|dependents] [--no-claim] [--include-milestones]` — claim up to `--n` ready tasks, ranked by priority or unblock count.
 - `todograph done <id>...` — mark items done and report newly unlocked tasks, decisions and milestones.
 - `todograph unpick <id>...` — release claimed items back to `open`.

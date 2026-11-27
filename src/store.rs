@@ -131,6 +131,8 @@ pub struct GraphInput {
     pub format: GraphFormat,
     pub focus: Option<String>,
     pub max_waves: Option<usize>,
+    /// Renders every todo; otherwise [`Dag::HEAD_NODES`] from the head of the graph.
+    pub full: bool,
 }
 
 /// One todo picked by [`GraphStore::pick`].
@@ -1011,7 +1013,8 @@ impl GraphStore {
         }
     }
 
-    /// Renders the graph in the requested format.
+    /// Renders the graph in the requested format: every todo with `input.full`, otherwise the
+    /// head of the graph, [`Dag::HEAD_NODES`] nodes in wave order.
     ///
     /// # Errors
     ///
@@ -1029,18 +1032,20 @@ impl GraphStore {
             }
             return Err(StoreError::NotFound(focus.to_owned()));
         }
+        let (focus, max_waves) = (input.focus.as_deref(), input.max_waves);
+        let max_nodes = (!input.full).then_some(Dag::HEAD_NODES);
         let rendered = match input.format {
             GraphFormat::Wave => self
                 .dag
-                .render_wave(input.focus.as_deref(), input.max_waves, &self.diagnostics)
+                .render_wave(focus, max_waves, max_nodes, &self.diagnostics)
                 .map(GraphOutput::Wave),
             GraphFormat::Mermaid => self
                 .dag
-                .render_mermaid(input.focus.as_deref(), input.max_waves)
+                .render_mermaid(focus, max_waves, max_nodes)
                 .map(GraphOutput::Mermaid),
             GraphFormat::Json => self
                 .dag
-                .render_json(input.focus.as_deref(), input.max_waves, &self.diagnostics)
+                .render_json(focus, max_waves, max_nodes, &self.diagnostics)
                 .map(GraphOutput::Json),
         };
         rendered.ok_or_else(|| StoreError::NotFound(input.focus.clone().unwrap_or_default()))

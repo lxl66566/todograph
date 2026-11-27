@@ -8,7 +8,7 @@ use std::{
 
 use tempfile::TempDir;
 use todograph::{
-    model::{Config, DiagnosticCode, Priority, Severity, TodoStatus, TodoType},
+    model::{Config, DiagnosticCode, GraphFormat, Priority, Severity, TodoStatus, TodoType},
     store::{
         CreateInput, GraphInput, GraphOutput, GraphStore, ListFilter, Patch, PickInput, SkipReason,
         SkippedId, StoreError, UpdateInput, find_workspace_dir,
@@ -998,6 +998,53 @@ fn graph_renders_and_rejects_unknown_focus() {
             .to_string()
             .contains("todo `a` is done; done and cancelled todos are excluded from the graph")
     );
+}
+
+#[test]
+fn graph_renders_the_head_unless_full() {
+    let (_workspace, todograph) = workspace();
+    let store = open_with(&todograph, |dir| {
+        for index in 0..35 {
+            let id = format!("t{index:02}");
+            write_md(dir, &id, &valid_md(&id, ""));
+        }
+    });
+
+    // The first 30 nodes in wave order are rendered; the rest is counted.
+    let GraphOutput::Wave(head) = store.graph(&GraphInput::default()).unwrap() else {
+        panic!("wave is the default format")
+    };
+    assert!(head.contains("- [P2] t29 - t29 work\n"), "{head}");
+    assert!(!head.contains("t30"), "{head}");
+    assert!(head.ends_with("... and 5 more (`--full`)"), "{head}");
+    let GraphOutput::Json(json) = store
+        .graph(&GraphInput {
+            format: GraphFormat::Json,
+            ..GraphInput::default()
+        })
+        .unwrap()
+    else {
+        panic!("json format")
+    };
+    assert_eq!(json["hidden_nodes"], 5);
+    assert_eq!(json["summary"]["open"], 35);
+
+    // `full` renders every node in every format.
+    for format in [GraphFormat::Wave, GraphFormat::Mermaid, GraphFormat::Json] {
+        let output = store
+            .graph(&GraphInput {
+                format,
+                full: true,
+                ..GraphInput::default()
+            })
+            .unwrap();
+        let text = match &output {
+            GraphOutput::Wave(text) | GraphOutput::Mermaid(text) => text.clone(),
+            GraphOutput::Json(json) => json.to_string(),
+        };
+        assert!(text.contains("t34"), "{format:?}: {text}");
+        assert!(!text.contains("--full"), "{format:?}: {text}");
+    }
 }
 
 #[test]

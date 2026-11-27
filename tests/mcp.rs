@@ -263,6 +263,38 @@ fn stdio_session_handshake_tools_and_errors() {
 }
 
 #[test]
+fn graph_renders_the_head_unless_full() {
+    let project = workspace();
+    let mut session = Session::spawn(project.path());
+    let mut id = handshake(&mut session);
+
+    for index in 0..35 {
+        let response = session.call(
+            id,
+            "todograph_create",
+            &json!({"id": format!("t{index:02}"), "description": "d"}),
+        );
+        id += 1;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+
+    // The head is the first 30 nodes in wave order; the rest is counted.
+    let response = session.call(id, "todograph_graph", &json!({}));
+    id += 1;
+    let head = text(&response);
+    assert!(head.contains("- [P2] t29 - d\n"), "{head}");
+    assert!(!head.contains("t30"), "{head}");
+    assert!(head.ends_with("... and 5 more (`--full`)"), "{head}");
+
+    let response = session.call(id, "todograph_graph", &json!({"full": true}));
+    let full = text(&response);
+    assert!(full.ends_with("- [P2] t34 - d"), "{full}");
+    assert!(!full.contains("--full"), "{full}");
+
+    session.assert_stdout_pure();
+}
+
+#[test]
 fn todograph_split_rewires_dependents_and_rejects_bad_input() {
     let project = workspace();
     let mut session = Session::spawn(project.path());
