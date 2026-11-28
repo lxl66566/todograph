@@ -68,6 +68,13 @@ Recognized YAML keys:
   3. Cancelled (`in cancelled_ids` -> emit diagnostic warning)
   4. Dangling (`missing` -> emit diagnostic error)
 
+### Shared Storage and Claims
+
+- `pick` supports explicit ID and assignee selection with `--ids ... --assignee ...`. Claims MUST reload and write under the persistent inter-process `.lock` before returning. Initialization uses the same lock. A Git commit is never required to publish a claim.
+- Each lane claims only its own IDs under a unique assignee. Generic `update` MUST reject assignee transfer and status transitions to `open` or `cancelled` while a todo is `in_progress`; releasing a claim uses `unpick`. Body updates and completion remain available.
+- `unpick` accepts a progress note through `--note` or `--note-file`, appends it exactly as supplied, clears the assignee, and returns the todo to `open`. A note file named `-` reads stdin.
+- `create` and `update` support `--body-file`, with `-` reading stdin. `update` also supports `--append-body` and `--append-body-file`; appended text MUST be added exactly as supplied. Body-only progress and history updates MAY target done todos and MUST leave their status `done`.
+
 ### Strict Write Validation vs Permissive Disk Loading
 
 1. No Cycles on Tool Writes (Reject):
@@ -82,7 +89,7 @@ Recognized YAML keys:
 
 1. Frontmatter-only scan: Startup and file-watcher indexing must stream line-by-line, validate the opening `(handling optional UTF-8 BOM and CRLF/LF), stop immediately at the closing` (capped at a safe limit such as 64 KiB / 256 lines), and close the file handle without reading the body.
 2. Incremental updates: On `.agents/todograph/` filesystem events, re-parse only affected `.md` file(s) and recompute derived DAG state. Reload config and re-validate if `config.toml` changes.
-3. Atomic writes: Mutating commands must write to a hidden temporary file inside `.agents/todograph/` (e.g., `.tmp.<id>.md`, ignored by scanner/watcher) and rename atomically. Updating frontmatter MUST preserve the Markdown body byte-for-byte.
+3. Atomic writes: Mutating commands must write to a hidden temporary file inside `.agents/todograph/` (e.g., `.tmp.<id>.md`, ignored by scanner/watcher) and rename atomically. Updating frontmatter MUST preserve the Markdown body byte-for-byte. The persistent `.lock` serializes initialization and every reload/validate/write mutation; the replaceable config file MUST NOT be used as the lock identity.
 
 ### Robustness & Self-Healing Rules
 
@@ -116,7 +123,8 @@ A node is ready/unlocked when `status == open`, it is not part of a cycle, and e
 ### `pick` & `done` Behavior
 
 - `pick`:
-  - Selects up to `N` ready `task` nodes (optionally including `milestone` if requested; always excluding `decision` unless explicitly targeted).
+  - Selects up to `N` ready `task` nodes (optionally including `milestone` if requested; always excluding `decision` unless explicitly targeted), or claims explicitly supplied ready IDs.
+  - Supports setting a unique lane `assignee` while claiming.
   - Ranking modes:
     - `priority` (default): `priority ASC`, tie-break `transitive_unblock_count DESC`, then `created_at ASC`.
     - `dependents`: `direct_dependents_count DESC` (or transitive unblock count), tie-break `priority ASC`.

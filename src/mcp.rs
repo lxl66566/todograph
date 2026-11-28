@@ -166,6 +166,11 @@ impl GraphParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PickParams {
+    /// Explicit todo ids to pick; decisions and milestones are allowed.
+    #[serde(default)]
+    ids: Vec<String>,
+    /// Assignee to record on claimed todos.
+    assignee: Option<String>,
     /// Maximum number of todos to pick (default 1).
     n: Option<usize>,
     /// `priority` (default) or `dependents`.
@@ -179,20 +184,31 @@ struct PickParams {
 impl PickParams {
     fn into_input(self) -> store::PickInput {
         store::PickInput {
+            ids: self.ids,
             n: self.n.unwrap_or(1),
             rank: self.rank.map_or(RankMode::Priority, Into::into),
             include_milestones: self.include_milestones.unwrap_or(false),
             claim: self.claim.unwrap_or(true),
+            assignee: self.assignee,
         }
     }
 }
 
-/// Common `ids` parameter of `todograph_unpick`, `todograph_done` and `todograph_show`.
+/// Common `ids` parameter of `todograph_done` and `todograph_show`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct IdsParams {
     /// Todo ids.
     ids: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UnpickParams {
+    /// Todo ids.
+    ids: Vec<String>,
+    /// Progress note appended exactly as supplied to every released body.
+    note: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -259,6 +275,8 @@ struct UpdateParams {
     clear_assignee: bool,
     /// New markdown body, replacing the old one.
     body: Option<String>,
+    /// Text appended exactly as supplied to the old markdown body.
+    append_body: Option<String>,
 }
 
 impl UpdateParams {
@@ -266,6 +284,11 @@ impl UpdateParams {
         if self.clear_assignee && self.assignee.is_some() {
             return Err(StoreError::InvalidRequest(
                 "`clear_assignee` and `assignee` are mutually exclusive".to_owned(),
+            ));
+        }
+        if self.body.is_some() && self.append_body.is_some() {
+            return Err(StoreError::InvalidRequest(
+                "`body` and `append_body` are mutually exclusive".to_owned(),
             ));
         }
         Ok(UpdateInput {
@@ -286,6 +309,7 @@ impl UpdateParams {
                 self.assignee.map_or(Patch::Keep, Patch::Set)
             },
             body: self.body.map_or(Patch::Keep, Patch::Set),
+            append_body: self.append_body,
         })
     }
 }
@@ -620,6 +644,12 @@ impl TodographServer {
     fn with<R>(&self, f: impl FnOnce(&mut GraphStore) -> R) -> R {
         self.live.with(f)
     }
+
+    fn with_mutation(&self, f: impl FnOnce(&mut GraphStore) -> CallToolResult) -> CallToolResult {
+        self.live
+            .with_mutation(f)
+            .unwrap_or_else(|error| tool_error(&error))
+    }
 }
 
 #[tool_router(router = tool_router)]
@@ -637,9 +667,12 @@ impl TodographServer {
         })
     }
 
-    #[tool(description = "Claim up to n ready tasks as in_progress, best first.")]
+    #[tool(
+        description = "Claim explicit ready ids, or up to n ready tasks as in_progress, best \
+                       first."
+    )]
     fn todograph_pick(&self, Parameters(params): Parameters<PickParams>) -> CallToolResult {
-        self.with(|store| {
+        self.with_mutation(|store| {
             let picked = store.pick(&params.into_input());
             mutation_result(store.diagnostics().len(), picked, |picked| {
                 render_pick(picked)
@@ -648,16 +681,16 @@ impl TodographServer {
     }
 
     #[tool(description = "Release in_progress todos back to open.")]
-    fn todograph_unpick(&self, Parameters(params): Parameters<IdsParams>) -> CallToolResult {
-        self.with(|store| {
-            let released = store.unpick(&params.ids);
+    fn todograph_unpick(&self, Parameters(params): Parameters<UnpickParams>) -> CallToolResult {
+        self.with_mutation(|store| {
+            let released = store.unpick_with_note(&params.ids, params.note.as_deref());
             mutation_result(store.diagnostics().len(), released, render_unpick)
         })
     }
 
     #[tool(description = "Mark todos done; reports what they unlock.")]
     fn todograph_done(&self, Parameters(params): Parameters<IdsParams>) -> CallToolResult {
-        self.with(|store| {
+        self.with_mutation(|store| {
             let done = store.done(&params.ids);
             mutation_result(store.diagnostics().len(), done, render_done)
         })
@@ -674,7 +707,7 @@ impl TodographServer {
             Ok(input) => input,
             Err(err) => return tool_error(&err),
         };
-        self.with(|store| {
+        self.with_mutation(|store| {
             let created = store.create(input);
             mutation_result(store.diagnostics().len(), created, |meta: &TodoMeta| {
                 format!(
@@ -694,7 +727,7 @@ impl TodographServer {
             Ok(input) => input,
             Err(err) => return tool_error(&err),
         };
-        self.with(|store| {
+        self.with_mutation(|store| {
             let outcome = store.update(&id, input);
             mutation_result(store.diagnostics().len(), outcome, render_update)
         })
@@ -707,7 +740,7 @@ impl TodographServer {
     fn todograph_split(&self, Parameters(params): Parameters<SplitParams>) -> CallToolResult {
         let id = params.id.clone();
         let input = params.into_input();
-        self.with(|store| {
+        self.with_mutation(|store| {
             let outcome = store.split(&id, input);
             mutation_result(store.diagnostics().len(), outcome, render_split)
         })
@@ -902,6 +935,18 @@ mod tests {
                 "type": ["string", "null"],
             })
         );
+        assert_eq!(param("todograph_pick", "ids")["type"], json!("array"));
+        assert_eq!(
+            param("todograph_pick", "ids")["items"]["type"],
+            json!("string")
+        );
+        for (tool, field) in [
+            ("todograph_pick", "assignee"),
+            ("todograph_unpick", "note"),
+            ("todograph_update", "append_body"),
+        ] {
+            assert_eq!(param(tool, field)["type"], json!(["string", "null"]));
+        }
         assert_eq!(
             param("todograph_list", "statuses"),
             json!({
@@ -954,14 +999,17 @@ mod tests {
         });
 
         let pick = params::<PickParams>(json!({
-            "n": 5, "rank": "dependents", "include_milestones": true, "claim": false
+            "ids": ["m", "d"], "assignee": "me", "n": 5, "rank": "dependents",
+            "include_milestones": true, "claim": true
         }))
         .into_input();
         assert_eq!(pick, store::PickInput {
+            ids: vec!["m".to_owned(), "d".to_owned()],
             n: 5,
             rank: RankMode::Dependents,
             include_milestones: true,
-            claim: false,
+            claim: true,
+            assignee: Some("me".to_owned()),
         });
         assert_eq!(
             params::<PickParams>(json!({})).into_input(),
@@ -970,6 +1018,9 @@ mod tests {
 
         let ids = params::<IdsParams>(json!({"ids": ["a", "b"]})).ids;
         assert_eq!(ids, ["a", "b"]);
+        let unpick = params::<UnpickParams>(json!({"ids": ["a"], "note": "\nprogress"}));
+        assert_eq!(unpick.ids, ["a"]);
+        assert_eq!(unpick.note.as_deref(), Some("\nprogress"));
 
         let create = params::<CreateParams>(json!({
             "id": "a", "description": "Write store", "priority": 0, "type": "decision",
@@ -1022,6 +1073,16 @@ mod tests {
             .into_input()
             .expect("update assignee");
         assert_eq!(update.assignee, Patch::Set("you".to_owned()));
+        let update = params::<UpdateParams>(json!({"id": "a", "append_body": "\nmore"}))
+            .into_input()
+            .expect("append body");
+        assert_eq!(update.append_body.as_deref(), Some("\nmore"));
+        let error = params::<UpdateParams>(json!({
+            "id": "a", "body": "replacement", "append_body": "more"
+        }))
+        .into_input()
+        .expect_err("body replacement and append are mutually exclusive");
+        assert_eq!(error.code(), "invalid_request");
         assert_eq!(
             params::<UpdateParams>(json!({"id": "a"}))
                 .into_input()

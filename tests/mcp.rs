@@ -306,6 +306,93 @@ fn stdio_session_handshake_tools_and_errors() {
 }
 
 #[test]
+fn explicit_claims_notes_and_body_appends_flow_through_tools() {
+    let project = workspace();
+    let store_dir = project.path().join(".agents/todograph");
+    let mut session = Session::spawn(project.path());
+    let mut id = handshake(&mut session);
+
+    for (todo, ty) in [("decide", "decision"), ("release", "milestone")] {
+        let response = session.call(
+            id,
+            "todograph_create",
+            &json!({"id": todo, "description": todo, "type": ty, "body": "base"}),
+        );
+        id += 1;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+    let response = session.call(
+        id,
+        "todograph_pick",
+        &json!({"ids": ["decide", "release"], "assignee": "agent"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    for todo in ["decide", "release"] {
+        let file = std::fs::read_to_string(store_dir.join(format!("{todo}.md"))).unwrap();
+        assert!(file.contains("status: in_progress\n"), "{file}");
+        assert!(file.contains("assignee: agent\n"), "{file}");
+    }
+
+    let claimed = std::fs::read_to_string(store_dir.join("release.md")).unwrap();
+    for patch in [
+        json!({"id": "release", "assignee": "other"}),
+        json!({"id": "release", "status": "open"}),
+    ] {
+        let response = session.call(id, "todograph_update", &patch);
+        id += 1;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(text(&response).contains("already_claimed"), "{response}");
+        assert_eq!(
+            std::fs::read_to_string(store_dir.join("release.md")).unwrap(),
+            claimed
+        );
+    }
+
+    let response = session.call(
+        id,
+        "todograph_unpick",
+        &json!({"ids": ["decide"], "note": "\nprogress\n"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let file = std::fs::read_to_string(store_dir.join("decide.md")).unwrap();
+    assert!(file.contains("status: open\n"), "{file}");
+    assert!(!file.contains("assignee:"), "{file}");
+    assert!(file.ends_with("---\nbase\nprogress\n"), "{file}");
+
+    let response = session.call(
+        id,
+        "todograph_update",
+        &json!({"id": "release", "append_body": "\nmore"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let before = std::fs::read_to_string(store_dir.join("release.md")).unwrap();
+    assert!(before.ends_with("---\nbase\nmore"), "{before}");
+
+    let response = session.call(
+        id,
+        "todograph_update",
+        &json!({"id": "release", "body": "replace", "append_body": "append"}),
+    );
+    id += 1;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(text(&response).contains("mutually exclusive"), "{response}");
+    assert_eq!(
+        std::fs::read_to_string(store_dir.join("release.md")).unwrap(),
+        before
+    );
+
+    let response = session.call(id, "todograph_pick", &json!({"ids": ["release"]}));
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(text(&response).contains("already_claimed"), "{response}");
+    assert!(text(&response).contains("agent"), "{response}");
+
+    session.assert_stdout_pure();
+}
+
+#[test]
 fn graph_renders_the_head_unless_full() {
     let project = workspace();
     let mut session = Session::spawn(project.path());

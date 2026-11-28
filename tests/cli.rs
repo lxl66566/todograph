@@ -2,7 +2,12 @@
 //! drives of `main` against a real temporary workspace. Store internals are covered in
 //! `store.rs` and are not repeated here.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write as _,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use serde_json::{Value, json};
 
@@ -73,6 +78,29 @@ fn run_in(project: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     run(&full)
 }
 
+/// Runs the binary with `args` and the supplied stdin bytes.
+fn run_with_stdin(args: &[&str], input: &str) -> (Option<i32>, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_todograph"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the binary");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for the binary");
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+    )
+}
+
 /// Runs the binary with `--json --dir project` and returns the parsed stdout object.
 fn run_json(project: &Path, args: &[&str]) -> Value {
     let mut full = vec!["--json"];
@@ -132,6 +160,109 @@ fn pick_claims_ready_todos_as_in_progress() {
     // Claimed todos are no longer pickable.
     let json = run_json(project.path(), &["pick"]);
     assert_eq!(json["picked"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn explicit_pick_and_unpick_note_flow_through_the_cli() {
+    let (project, _workspace) = initialized();
+    create(project.path(), &["a", "-d", "work", "--body", "base"]);
+
+    let json = run_json(project.path(), &["pick", "--ids", "a", "--assignee", "ada"]);
+    assert_eq!(json["picked"][0]["meta"]["status"], "in_progress");
+    assert_eq!(json["picked"][0]["meta"]["assignee"], "ada");
+
+    for args in [
+        &["update", "a", "--assignee", "other"][..],
+        &["update", "a", "--status", "open"][..],
+    ] {
+        let (code, _, stderr) = run_in(project.path(), args);
+        assert_eq!(code, Some(1), "args: {args:?}");
+        assert!(stderr.contains("already_claimed"), "{stderr}");
+    }
+    let json = run_json(project.path(), &["show", "a"]);
+    assert_eq!(json["todos"][0]["meta"]["assignee"], "ada");
+    assert_eq!(json["todos"][0]["meta"]["status"], "in_progress");
+
+    let json = run_json(project.path(), &["unpick", "a", "--note", "\npaused\n"]);
+    assert_eq!(json["unpicked"][0]["status"], "open");
+    assert_eq!(json["unpicked"][0]["assignee"], Value::Null);
+    let json = run_json(project.path(), &["show", "a"]);
+    assert_eq!(json["todos"][0]["body"], "base\npaused\n");
+}
+
+#[test]
+fn body_and_note_files_resolve_at_execution_including_stdin() {
+    let (project, _workspace) = initialized();
+    let body = project.path().join("body.md");
+    fs::write(&body, "from file").expect("write body");
+    create(project.path(), &[
+        "a",
+        "-d",
+        "work",
+        "--body-file",
+        body.to_str().expect("UTF-8 path"),
+    ]);
+    let json = run_json(project.path(), &["show", "a"]);
+    assert_eq!(json["todos"][0]["body"], "from file");
+
+    fs::write(&body, "replacement").expect("write replacement");
+    let (code, _, stderr) = run_in(project.path(), &[
+        "update",
+        "a",
+        "--body-file",
+        body.to_str().expect("UTF-8 path"),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    fs::write(&body, "\nappended\n").expect("write append");
+    let (code, _, stderr) = run_in(project.path(), &[
+        "update",
+        "a",
+        "--append-body-file",
+        body.to_str().expect("UTF-8 path"),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let json = run_json(project.path(), &["show", "a"]);
+    assert_eq!(json["todos"][0]["body"], "replacement\nappended\n");
+
+    let dir = project.path().to_string_lossy().into_owned();
+    let (code, _, stderr) = run_with_stdin(
+        &[
+            "--dir",
+            &dir,
+            "create",
+            "b",
+            "-d",
+            "stdin",
+            "--body-file",
+            "-",
+        ],
+        "stdin body\n",
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let json = run_json(project.path(), &["show", "b"]);
+    assert_eq!(json["todos"][0]["body"], "stdin body\n");
+
+    let (code, _, stderr) = run_in(project.path(), &["pick", "--ids", "b"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, _, stderr) = run_with_stdin(
+        &["--dir", &dir, "unpick", "b", "--note-file", "-"],
+        "\nnote from stdin",
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let json = run_json(project.path(), &["show", "b"]);
+    assert_eq!(json["todos"][0]["body"], "stdin body\n\nnote from stdin");
+
+    let missing = project.path().join("missing.md");
+    let (code, stdout, stderr) = run_in(project.path(), &[
+        "update",
+        "a",
+        "--body-file",
+        missing.to_str().expect("UTF-8 path"),
+    ]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("cannot read body file"), "{stderr}");
+    assert!(stderr.contains("missing.md"), "{stderr}");
 }
 
 #[test]

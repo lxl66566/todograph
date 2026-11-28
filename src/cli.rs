@@ -35,7 +35,8 @@
 
 use std::{
     borrow::Cow,
-    io::{self, Write},
+    fs,
+    io::{self, Read as _, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -106,11 +107,7 @@ pub enum Command {
     Pick(PickArgs),
 
     /// Release claimed todos back to open
-    Unpick {
-        /// Todo ids
-        #[arg(required = true, value_name = "ID")]
-        ids: Vec<String>,
-    },
+    Unpick(UnpickArgs),
 
     /// Mark todos as done and list what they unlock
     Done {
@@ -163,13 +160,17 @@ pub struct CreateArgs {
     pub assignee: Option<String>,
 
     /// Markdown body
-    #[arg(long)]
+    #[arg(long, conflicts_with = "body_file")]
     pub body: Option<String>,
+
+    /// Read the markdown body from PATH, or stdin when PATH is `-`
+    #[arg(long, value_name = "PATH")]
+    pub body_file: Option<PathBuf>,
 }
 
 impl CreateArgs {
-    /// The store input described by these arguments.
-    fn input(&self) -> CreateInput {
+    /// Maps arguments after execution has resolved the body text.
+    fn input(&self, body: String) -> CreateInput {
         CreateInput {
             id: self.id.clone(),
             description: self.description.clone(),
@@ -178,7 +179,7 @@ impl CreateArgs {
             deps: split_list(&self.deps),
             tags: split_list(&self.tags),
             assignee: self.assignee.clone(),
-            body: self.body.clone().unwrap_or_default(),
+            body,
         }
     }
 }
@@ -222,13 +223,25 @@ pub struct UpdateArgs {
     pub clear_assignee: bool,
 
     /// New markdown body, replacing the whole body
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["body_file", "append_body", "append_body_file"])]
     pub body: Option<String>,
+
+    /// Read the replacement markdown body from PATH, or stdin when PATH is `-`
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["append_body", "append_body_file"])]
+    pub body_file: Option<PathBuf>,
+
+    /// Append exactly this text to the markdown body
+    #[arg(long, conflicts_with_all = ["append_body_file"])]
+    pub append_body: Option<String>,
+
+    /// Append the exact contents of PATH, or stdin when PATH is `-`
+    #[arg(long, value_name = "PATH")]
+    pub append_body_file: Option<PathBuf>,
 }
 
 impl UpdateArgs {
-    /// The store input described by these arguments.
-    fn input(&self) -> UpdateInput {
+    /// Maps arguments after execution has resolved replacement and append text.
+    fn input(&self, body: Option<String>, append_body: Option<String>) -> UpdateInput {
         let list = |items: &Option<Vec<String>>| {
             items
                 .as_deref()
@@ -242,7 +255,8 @@ impl UpdateArgs {
             deps: list(&self.deps),
             tags: list(&self.tags),
             assignee: if self.clear_assignee { Patch::Clear } else { patch(self.assignee.clone()) },
-            body: patch(self.body.clone()),
+            body: body.map_or(Patch::Keep, Patch::Set),
+            append_body,
         }
     }
 }
@@ -291,6 +305,14 @@ impl ListArgs {
 /// Arguments of `pick`.
 #[derive(Debug, Args)]
 pub struct PickArgs {
+    /// Explicit todo ids to pick, comma-separated; decisions and milestones are allowed
+    #[arg(long, value_delimiter = ',', value_name = "ID,ID")]
+    pub ids: Vec<String>,
+
+    /// Assignee to record on claimed todos
+    #[arg(long, conflicts_with = "no_claim")]
+    pub assignee: Option<String>,
+
     /// Maximum number of todos to pick
     #[arg(long = "n", value_name = "N", default_value_t = 1)]
     pub n: usize,
@@ -312,12 +334,30 @@ impl PickArgs {
     /// The store input described by these arguments.
     fn input(&self) -> PickInput {
         PickInput {
+            ids: self.ids.iter().map(|id| id.trim().to_owned()).collect(),
             n: self.n,
             rank: self.rank,
             include_milestones: self.include_milestones,
             claim: !self.no_claim,
+            assignee: self.assignee.clone(),
         }
     }
+}
+
+/// Arguments of `unpick`.
+#[derive(Debug, Args)]
+pub struct UnpickArgs {
+    /// Todo ids
+    #[arg(required = true, value_name = "ID")]
+    pub ids: Vec<String>,
+
+    /// Progress note appended exactly as supplied to every released body
+    #[arg(long, conflicts_with = "note_file")]
+    pub note: Option<String>,
+
+    /// Read the progress note from PATH, or stdin when PATH is `-`
+    #[arg(long, value_name = "PATH")]
+    pub note_file: Option<PathBuf>,
 }
 
 /// Arguments of `split`.
@@ -413,6 +453,13 @@ pub enum RunError {
     /// The result could not be written.
     #[error(transparent)]
     Output(#[from] io::Error),
+    /// A body or note input could not be read.
+    #[error("cannot read {what}: {source}")]
+    Input {
+        what: String,
+        #[source]
+        source: io::Error,
+    },
     /// The MCP server failed.
     #[error(transparent)]
     Mcp(#[from] McpError),
@@ -424,9 +471,40 @@ impl RunError {
     pub fn code(&self) -> Cow<'static, str> {
         match self {
             Self::Store(error) => Cow::Borrowed(error.code()),
-            Self::Output(_) => Cow::Borrowed("io"),
+            Self::Output(_) | Self::Input { .. } => Cow::Borrowed("io"),
             Self::Mcp(error) => Cow::Borrowed(error.code()),
         }
+    }
+}
+
+/// Resolves an optional text/file pair at execution time. A file named `-` reads stdin.
+fn optional_text(
+    text: Option<&String>,
+    file: Option<&PathBuf>,
+    kind: &str,
+) -> Result<Option<String>, RunError> {
+    if let Some(text) = text {
+        return Ok(Some(text.clone()));
+    }
+    let Some(path) = file else {
+        return Ok(None);
+    };
+    if path == Path::new("-") {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|source| RunError::Input {
+                what: format!("{kind} from stdin"),
+                source,
+            })?;
+        Ok(Some(text))
+    } else {
+        fs::read_to_string(path)
+            .map(Some)
+            .map_err(|source| RunError::Input {
+                what: format!("{kind} file `{}`", path.display()),
+                source,
+            })
     }
 }
 
@@ -548,7 +626,11 @@ impl Session<'_> {
             Command::Init => unreachable!("`init` runs without a loaded workspace"),
             Command::Mcp => unreachable!("`mcp` runs without a loaded workspace"),
             Command::Create(args) => {
-                let meta = self.store.create(args.input())?;
+                let body = optional_text(args.body.as_ref(), args.body_file.as_ref(), "body")?
+                    .unwrap_or_default();
+                let meta = self
+                    .store
+                    .with_mutation(|store| store.create(args.input(body)))??;
                 self.report("todo", &meta, |out| write_create_human(&meta, out))?;
             },
             Command::Show { ids } => {
@@ -567,17 +649,30 @@ impl Session<'_> {
                 self.report("todos", &value, |out| write_list_human(&outcome, out))?;
             },
             Command::Update(args) => {
-                let outcome = self.store.update(&args.id, args.input())?;
+                let body = optional_text(args.body.as_ref(), args.body_file.as_ref(), "body")?;
+                let append = optional_text(
+                    args.append_body.as_ref(),
+                    args.append_body_file.as_ref(),
+                    "appended body",
+                )?;
+                let outcome = self
+                    .store
+                    .with_mutation(|store| store.update(&args.id, args.input(body, append)))??;
                 self.report("update", &outcome, |out| write_update_human(&outcome, out))?;
             },
             Command::Pick(args) => {
-                let picked = self.store.pick(&args.input())?;
+                let picked = self
+                    .store
+                    .with_mutation(|store| store.pick(&args.input()))??;
                 self.report("picked", picked.as_slice(), |out| {
                     write_pick_human(&picked, out)
                 })?;
             },
-            Command::Unpick { ids } => {
-                let outcome = self.store.unpick(ids)?;
+            Command::Unpick(args) => {
+                let note = optional_text(args.note.as_ref(), args.note_file.as_ref(), "note")?;
+                let outcome = self
+                    .store
+                    .with_mutation(|store| store.unpick_with_note(&args.ids, note.as_deref()))??;
                 let value = json!({
                     "unpicked": outcome.released,
                     "skipped": outcome.skipped,
@@ -585,11 +680,13 @@ impl Session<'_> {
                 self.report("unpicked", &value, |out| write_unpick_human(&outcome, out))?;
             },
             Command::Done { ids } => {
-                let outcome = self.store.done(ids)?;
+                let outcome = self.store.with_mutation(|store| store.done(ids))??;
                 self.report("done", &outcome, |out| write_done_human(&outcome, out))?;
             },
             Command::Split(args) => {
-                let outcome = self.store.split(&args.id, args.input())?;
+                let outcome = self
+                    .store
+                    .with_mutation(|store| store.split(&args.id, args.input()))??;
                 self.report("split", &outcome, |out| write_split_human(&outcome, out))?;
             },
             Command::Graph(args) => {
@@ -1058,6 +1155,27 @@ mod tests {
     fn rejects_conflicting_and_invalid_arguments() {
         assert_rejected(&["list", "--all", "--status", "open"]);
         assert_rejected(&["update", "a", "--assignee", "me", "--clear-assignee"]);
+        assert_rejected(&[
+            "create",
+            "a",
+            "-d",
+            "s",
+            "--body",
+            "x",
+            "--body-file",
+            "x.md",
+        ]);
+        assert_rejected(&["update", "a", "--body", "x", "--append-body", "y"]);
+        assert_rejected(&[
+            "update",
+            "a",
+            "--body-file",
+            "x.md",
+            "--append-body-file",
+            "y.md",
+        ]);
+        assert_rejected(&["unpick", "a", "--note", "x", "--note-file", "x.md"]);
+        assert_rejected(&["pick", "--no-claim", "--assignee", "me"]);
         assert_rejected(&["create", "a", "-d", "s", "--priority", "4"]);
         assert_rejected(&["create", "a", "-d", "s", "--priority", "high"]);
         assert_rejected(&["create", "a", "-d", "s", "--type", "epic"]);
@@ -1093,7 +1211,7 @@ mod tests {
         else {
             panic!("wrong subcommand");
         };
-        let input = args.input();
+        let input = args.input("text".to_owned());
         assert_eq!(input.id, "task-1");
         assert_eq!(input.description, "summary");
         assert_eq!(input.priority, Some(Priority::P1));
@@ -1107,11 +1225,19 @@ mod tests {
         let Command::Create(args) = cli(&["create", "a", "-d", "s"]).command else {
             panic!("wrong subcommand");
         };
-        assert_eq!(args.input(), CreateInput {
+        assert_eq!(args.input(String::new()), CreateInput {
             id: "a".to_owned(),
             description: "s".to_owned(),
             ..CreateInput::default()
         });
+
+        let Command::Create(args) =
+            cli(&["create", "a", "-d", "s", "--body-file", "body.md"]).command
+        else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(args.body_file, Some(PathBuf::from("body.md")));
+        assert_eq!(args.input("resolved".to_owned()).body, "resolved");
     }
 
     #[test]
@@ -1139,7 +1265,7 @@ mod tests {
         else {
             panic!("wrong subcommand");
         };
-        let input = args.input();
+        let input = args.input(Some("b".to_owned()), None);
         assert_eq!(input.description, Patch::Set("d".to_owned()));
         assert_eq!(input.priority, Patch::Set(Priority::P3));
         assert_eq!(input.ty, Patch::Set(TodoType::Milestone));
@@ -1153,13 +1279,22 @@ mod tests {
         let Command::Update(args) = cli(&["update", "a", "--assignee", "me"]).command else {
             panic!("wrong subcommand");
         };
-        assert_eq!(args.input().assignee, Patch::Set("me".to_owned()));
+        assert_eq!(args.input(None, None).assignee, Patch::Set("me".to_owned()));
 
         // No option at all keeps every field.
         let Command::Update(args) = cli(&["update", "a"]).command else {
             panic!("wrong subcommand");
         };
-        assert_eq!(args.input(), UpdateInput::default());
+        assert_eq!(args.input(None, None), UpdateInput::default());
+
+        let Command::Update(args) = cli(&["update", "a", "--append-body-file", "-"]).command else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(args.append_body_file, Some(PathBuf::from("-")));
+        assert_eq!(
+            args.input(None, Some("\nresolved".to_owned())).append_body,
+            Some("\nresolved".to_owned())
+        );
     }
 
     #[test]
@@ -1214,10 +1349,12 @@ mod tests {
             panic!("wrong subcommand");
         };
         assert_eq!(args.input(), PickInput {
+            ids: Vec::new(),
             n: 1,
             rank: RankMode::Priority,
             include_milestones: false,
             claim: true,
+            assignee: None,
         });
 
         let Command::Pick(args) = cli(&[
@@ -1228,17 +1365,32 @@ mod tests {
             "dependents",
             "--include-milestones",
             "--no-claim",
+            "--ids",
+            "m,d",
         ])
         .command
         else {
             panic!("wrong subcommand");
         };
         assert_eq!(args.input(), PickInput {
+            ids: vec!["m".to_owned(), "d".to_owned()],
             n: 3,
             rank: RankMode::Dependents,
             include_milestones: true,
             claim: false,
+            assignee: None,
         });
+
+        let Command::Pick(args) = cli(&["pick", "--ids", "a,b", "--assignee", "me"]).command else {
+            panic!("wrong subcommand");
+        };
+        let input = args.input();
+        assert_eq!(input.ids, ["a", "b"]);
+        assert_eq!(input.assignee.as_deref(), Some("me"));
+        let Command::Pick(args) = cli(&["pick", "--ids", ""]).command else {
+            panic!("wrong subcommand");
+        };
+        assert_eq!(args.input().ids, [""]);
     }
 
     #[test]

@@ -484,6 +484,285 @@ fn pick_claims_and_unpick_releases() {
 }
 
 #[test]
+fn explicit_pick_claims_named_types_and_records_assignee() {
+    let (_workspace, todograph) = workspace();
+    let mut store = GraphStore::load(&todograph).unwrap();
+    for (id, ty) in [
+        ("decide", TodoType::Decision),
+        ("release", TodoType::Milestone),
+    ] {
+        store
+            .create(CreateInput {
+                id: id.to_owned(),
+                description: format!("{id} work"),
+                ty: Some(ty),
+                ..CreateInput::default()
+            })
+            .unwrap();
+    }
+
+    let picked = store
+        .pick(&PickInput {
+            ids: vec!["release".to_owned(), "decide".to_owned()],
+            assignee: Some("ada".to_owned()),
+            ..PickInput::default()
+        })
+        .unwrap();
+    assert_eq!(
+        picked
+            .iter()
+            .map(|todo| todo.meta.id.as_str())
+            .collect::<Vec<_>>(),
+        ["release", "decide"]
+    );
+    assert!(
+        picked
+            .iter()
+            .all(|todo| todo.meta.status == TodoStatus::InProgress
+                && todo.meta.assignee.as_deref() == Some("ada"))
+    );
+}
+
+#[test]
+fn explicit_pick_validates_the_whole_batch_before_writing() {
+    let (_workspace, todograph) = workspace();
+    let mut store = GraphStore::load(&todograph).unwrap();
+    for id in ["ready", "blocked", "claimed", "finished", "cancelled"] {
+        create(&mut store, id);
+    }
+    store
+        .update("blocked", UpdateInput {
+            deps: Patch::Set(vec!["ready".to_owned()]),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    store
+        .update("claimed", UpdateInput {
+            status: Patch::Set(TodoStatus::InProgress),
+            assignee: Patch::Set("existing".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    store
+        .update("finished", UpdateInput {
+            status: Patch::Set(TodoStatus::Done),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    store
+        .update("cancelled", UpdateInput {
+            status: Patch::Set(TodoStatus::Cancelled),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    let before = fs::read(todograph.join("ready.md")).unwrap();
+
+    for invalid in ["blocked", "finished", "cancelled", "ghost", "ready"] {
+        let error = store
+            .pick(&PickInput {
+                ids: vec!["ready".to_owned(), invalid.to_owned()],
+                ..PickInput::default()
+            })
+            .unwrap_err();
+        assert_eq!(fs::read(todograph.join("ready.md")).unwrap(), before);
+        assert_ne!(error.code(), "already_claimed");
+    }
+    let error = store
+        .pick(&PickInput {
+            ids: vec!["ready".to_owned(), "claimed".to_owned()],
+            ..PickInput::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "already_claimed");
+    assert!(error.to_string().contains("claimed by `existing`"));
+    assert_eq!(fs::read(todograph.join("ready.md")).unwrap(), before);
+
+    let error = store
+        .pick(&PickInput {
+            ids: vec!["ready".to_owned(), "ready".to_owned()],
+            ..PickInput::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_request");
+    assert_eq!(fs::read(todograph.join("ready.md")).unwrap(), before);
+}
+
+#[test]
+fn a_stale_store_cannot_overwrite_an_existing_claim() {
+    let (_workspace, todograph) = workspace();
+    let mut first = GraphStore::load(&todograph).unwrap();
+    create(&mut first, "a");
+    let mut second = GraphStore::load(&todograph).unwrap();
+
+    first
+        .pick(&PickInput {
+            ids: vec!["a".to_owned()],
+            assignee: Some("first".to_owned()),
+            ..PickInput::default()
+        })
+        .unwrap();
+    let error = second.pick(&PickInput::default()).unwrap_err();
+    assert_eq!(error.code(), "already_claimed");
+    assert!(error.to_string().contains("first"));
+    let shown = second.show(&["a"]).unwrap();
+    let meta = shown[0].meta.as_ref().unwrap();
+    assert_eq!(meta.status, TodoStatus::InProgress);
+    assert_eq!(meta.assignee.as_deref(), Some("first"));
+}
+
+#[test]
+fn generic_update_cannot_release_or_transfer_a_claim() {
+    let (_workspace, todograph) = workspace();
+    let mut store = GraphStore::load(&todograph).unwrap();
+    create(&mut store, "a");
+    store
+        .pick(&PickInput {
+            ids: vec!["a".to_owned()],
+            assignee: Some("first".to_owned()),
+            ..PickInput::default()
+        })
+        .unwrap();
+
+    for input in [
+        UpdateInput {
+            assignee: Patch::Set("second".to_owned()),
+            ..UpdateInput::default()
+        },
+        UpdateInput {
+            assignee: Patch::Clear,
+            ..UpdateInput::default()
+        },
+        UpdateInput {
+            status: Patch::Set(TodoStatus::Open),
+            ..UpdateInput::default()
+        },
+        UpdateInput {
+            status: Patch::Set(TodoStatus::Cancelled),
+            ..UpdateInput::default()
+        },
+    ] {
+        let before = fs::read(todograph.join("a.md")).unwrap();
+        let error = store.update("a", input).unwrap_err();
+        assert_eq!(error.code(), "already_claimed");
+        assert!(error.to_string().contains("first"));
+        assert_eq!(fs::read(todograph.join("a.md")).unwrap(), before);
+    }
+
+    store
+        .update("a", UpdateInput {
+            append_body: Some("\nprogress".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    let meta = store.show(&["a"]).unwrap()[0].meta.clone().unwrap();
+    assert_eq!(meta.status, TodoStatus::InProgress);
+    assert_eq!(meta.assignee.as_deref(), Some("first"));
+}
+
+#[test]
+fn body_updates_preserve_done_metadata_and_exact_bytes() {
+    let (_workspace, todograph) = workspace();
+    let mut store = GraphStore::load(&todograph).unwrap();
+    store
+        .create(CreateInput {
+            id: "a".to_owned(),
+            description: "a work".to_owned(),
+            body: "old body".to_owned(),
+            ..CreateInput::default()
+        })
+        .unwrap();
+    store.done(&["a"]).unwrap();
+    let done_at = store.show(&["a"]).unwrap()[0]
+        .meta
+        .as_ref()
+        .unwrap()
+        .done_at;
+
+    store
+        .update("a", UpdateInput {
+            body: Patch::Set("replacement without newline".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    store
+        .update("a", UpdateInput {
+            append_body: Some("\nhistory".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    let shown = store.show(&["a"]).unwrap();
+    let meta = shown[0].meta.as_ref().unwrap();
+    assert_eq!(meta.status, TodoStatus::Done);
+    assert_eq!(meta.done_at, done_at);
+    assert_eq!(shown[0].body, "replacement without newline\nhistory");
+    assert!(
+        fs::read(todograph.join("a.md"))
+            .unwrap()
+            .ends_with(b"---\nreplacement without newline\nhistory")
+    );
+}
+
+#[test]
+fn unpick_appends_the_exact_note_and_clears_assignee() {
+    let (_workspace, todograph) = workspace();
+    let mut store = GraphStore::load(&todograph).unwrap();
+    store
+        .create(CreateInput {
+            id: "a".to_owned(),
+            description: "a work".to_owned(),
+            body: "body without newline".to_owned(),
+            ..CreateInput::default()
+        })
+        .unwrap();
+    store
+        .pick(&PickInput {
+            ids: vec!["a".to_owned()],
+            assignee: Some("ada".to_owned()),
+            ..PickInput::default()
+        })
+        .unwrap();
+
+    let released = store
+        .unpick_with_note(&["a"], Some("\nprogress\n"))
+        .unwrap();
+    assert_eq!(released.released[0].status, TodoStatus::Open);
+    assert_eq!(released.released[0].assignee, None);
+    let file = fs::read_to_string(todograph.join("a.md")).unwrap();
+    assert!(
+        file.ends_with("---\nbody without newline\nprogress\n"),
+        "{file}"
+    );
+    assert!(!file.contains("assignee:"), "{file}");
+}
+
+#[test]
+fn update_append_preserves_bytes_and_rejects_simultaneous_replacement() {
+    let (_workspace, todograph) = workspace();
+    let original = b"---\ndescription: a\ncreated_at: 2025-01-01T00:00:00Z\nupdated_at: \
+                      2025-01-01T00:00:00Z\n---\nbody\xff";
+    fs::write(todograph.join("a.md"), original).unwrap();
+    let mut store = GraphStore::load(&todograph).unwrap();
+
+    store
+        .update("a", UpdateInput {
+            append_body: Some("\nprogress".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap();
+    let appended = fs::read(todograph.join("a.md")).unwrap();
+    assert!(appended.ends_with(b"---\nbody\xff\nprogress"));
+    let error = store
+        .update("a", UpdateInput {
+            body: Patch::Set("replacement".to_owned()),
+            append_body: Some("append".to_owned()),
+            ..UpdateInput::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_request");
+    assert_eq!(fs::read(todograph.join("a.md")).unwrap(), appended);
+}
+
+#[test]
 fn done_splits_unlocked_nodes_and_validates_first() {
     let (_workspace, todograph) = workspace();
     let mut store = GraphStore::load(&todograph).unwrap();

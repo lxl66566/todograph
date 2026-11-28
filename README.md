@@ -45,6 +45,26 @@ When a task turns out too big to finish, `split` records the finished part as do
 $ todograph split parser-api --keep "Parse the frontmatter block" --new parser-emit "Emit frontmatter byte-for-byte"
 ```
 
+## Shared worktrees and parallel agents
+
+When invoked in a linked Git worktree, todograph uses the primary worktree's `.agents/todograph/`, so every lane sees the same todo files. The global `--dir <PATH>` selects a project directory explicitly and overrides this resolution.
+
+Claims are serialized with an inter-process lock and written to shared storage before `pick` returns. A claim is visible to other lanes immediately, with no Git commit required. Each lane should claim only its intended IDs with a unique assignee:
+
+```sh
+todograph pick --ids parser-api --assignee lane-api
+```
+
+Do not use generic `update` to change the status or assignee of another lane's `in_progress` todo. When releasing your own claim, use `unpick <ID> --note <TEXT>` or `--note-file <PATH>` to append a progress note exactly as supplied. Use `-` as the path to read the note from stdin. `unpick` clears the assignee and returns the todo to `open`.
+
+Commit todo state together with its related landing or in a chore batch. Claims themselves become visible without commits.
+
+## Body updates
+
+The CLI accepts body text directly. `create` and `update` also accept `--body-file <PATH>`, while `update` accepts `--append-body <TEXT>` and `--append-body-file <PATH>`. Use `-` as the path to read from stdin. Appended text is added exactly as supplied, so include any needed leading newline. Replacement and append options are mutually exclusive, and body-only mutations leave metadata unchanged except managed timestamps and use atomic writes.
+
+For long bodies, keep **Current state** and **Next slice** at the top. Add dated entries to an append-only history below them. Done todos can receive body-only progress and history updates while their status stays `done`.
+
 ## Frontmatter reference
 
 One file per todo, named `.agents/todograph/<id>.md` with `id` matching `[a-z0-9_-]+` and at most 64 chars.
@@ -94,7 +114,8 @@ When serving MCP, a file watcher reloads changed files incrementally, so manual 
 ## Safety
 
 - Indexing reads only the frontmatter, capped at 256 lines and 64 KiB; bodies are never scanned.
-- Writes are atomic: a hidden `.tmp.*` file is renamed into place.
+- Writes are atomic: a hidden `.tmp.*` file is renamed into place. Initialization, CLI and MCP mutations reload under the persistent cross-process `.lock`, whose identity does not change with config edits.
+- Automatic discovery in a Git linked worktree uses the main worktree's `.agents/todograph`; `--dir <PATH>` remains an exact project override. If neither Git nor worktree metadata identifies the main checkout, discovery fails instead of selecting a private workspace.
 - Deleting files, git operations and manual edits all work directly; todograph reconciles on the next scan.
 - Global flags `--json` and `--dir <PATH>` are accepted before or after the subcommand.
 

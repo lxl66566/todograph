@@ -15,7 +15,7 @@ use serde::{Serialize, Serializer};
 
 pub use crate::workspace::find_workspace_dir;
 use crate::{
-    dag::{ByType, Dag},
+    dag::{ByType, Candidate, Dag},
     lock::WorkspaceLock,
     model::{
         Config, Diagnostic, DiagnosticCode, GraphFormat, InvalidId, Priority, RankMode, Severity,
@@ -73,6 +73,8 @@ pub struct UpdateInput {
     pub assignee: Patch<String>,
     /// Replaces the whole markdown body.
     pub body: Patch<String>,
+    /// Appends these exact bytes to the markdown body.
+    pub append_body: Option<String>,
 }
 
 impl UpdateInput {
@@ -88,28 +90,35 @@ impl UpdateInput {
             tags: Patch::Keep,
             assignee: Patch::Keep,
             body: Patch::Keep,
+            append_body: None,
         })
     }
 }
 
 /// Options of [`GraphStore::pick`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickInput {
-    /// Maximum number of nodes returned.
+    /// Explicit ids to pick; empty selects ranked ready tasks.
+    pub ids: Vec<String>,
+    /// Maximum number of ranked nodes returned. Explicit ids are all returned.
     pub n: usize,
     pub rank: RankMode,
     pub include_milestones: bool,
     /// Sets picked nodes to `in_progress`.
     pub claim: bool,
+    /// Assignee recorded on claimed nodes; `None` keeps the stored assignee.
+    pub assignee: Option<String>,
 }
 
 impl Default for PickInput {
     fn default() -> Self {
         Self {
+            ids: Vec::new(),
             n: 1,
             rank: RankMode::Priority,
             include_milestones: false,
             claim: true,
+            assignee: None,
         }
     }
 }
@@ -307,6 +316,11 @@ pub enum StoreError {
     NotFound(String),
     #[error("todo `{0}` already exists")]
     AlreadyExists(String),
+    #[error("todo `{id}` is already claimed{}", claim_assignee(.assignee.as_deref()))]
+    AlreadyClaimed {
+        id: String,
+        assignee: Option<String>,
+    },
     #[error("cannot resolve the primary worktree from `{}`: {reason}; use `--dir` to select the shared project explicitly", .start.display())]
     WorkspaceResolution { start: PathBuf, reason: String },
     #[error("description of `{id}` is {actual} chars, limit is {limit}")]
@@ -336,6 +350,7 @@ impl StoreError {
             Self::InvalidId { .. } => "invalid_id",
             Self::NotFound(_) => "not_found",
             Self::AlreadyExists(_) => "already_exists",
+            Self::AlreadyClaimed { .. } => "already_claimed",
             Self::WorkspaceResolution { .. } => "workspace_resolution",
             Self::DescriptionTooLong { .. } => "description_too_long",
             Self::Cycle { .. } => "cycle",
@@ -368,6 +383,13 @@ impl From<parser::ParseError> for StoreError {
             },
         }
     }
+}
+
+fn claim_assignee(assignee: Option<&str>) -> String {
+    assignee.map_or_else(
+        || " (no assignee recorded)".to_owned(),
+        |assignee| format!(" by `{assignee}`"),
+    )
 }
 
 /// The last component of `path`, for diagnostics about a single file.
@@ -578,6 +600,7 @@ impl GraphStore {
             tags,
             assignee,
             body,
+            append_body,
         } = input;
         for (field, clear) in [
             ("description", description.is_clear()),
@@ -605,6 +628,21 @@ impl GraphStore {
                 message: problems(&full.diagnostics),
             });
         };
+        let changes_claim = before.status == TodoStatus::InProgress
+            && (match &assignee {
+                Patch::Set(assignee) => Some(assignee) != before.assignee.as_ref(),
+                Patch::Clear => true,
+                Patch::Keep => false,
+            } || matches!(
+                &status,
+                Patch::Set(TodoStatus::Open | TodoStatus::Cancelled)
+            ));
+        if changes_claim {
+            return Err(StoreError::AlreadyClaimed {
+                id: id.to_owned(),
+                assignee: before.assignee.clone(),
+            });
+        }
         let now = Timestamp::now();
         let mut after = before.clone();
         if let Patch::Set(description) = description {
@@ -644,11 +682,21 @@ impl GraphStore {
         after.updated_at = now;
 
         let format = full.raw.format();
-        let body = match body {
-            Patch::Set(body) => body.into_bytes(),
+        let body = match (body, append_body) {
+            (Patch::Set(_), Some(_)) => {
+                return Err(StoreError::InvalidRequest(
+                    "`body` and `append_body` are mutually exclusive".to_owned(),
+                ));
+            },
+            (Patch::Set(body), None) => body.into_bytes(),
+            (Patch::Keep, Some(append)) => {
+                let mut body = full.raw.body;
+                body.extend_from_slice(append.as_bytes());
+                body
+            },
             // The body on disk survives untouched.
-            Patch::Keep => full.raw.body,
-            Patch::Clear => unreachable!("`Clear` on `body` is rejected above"),
+            (Patch::Keep, None) => full.raw.body,
+            (Patch::Clear, _) => unreachable!("`Clear` on `body` is rejected above"),
         };
         atomic_write(&self.dir, id, &after, &body, format)?;
 
@@ -669,23 +717,36 @@ impl GraphStore {
         })
     }
 
-    /// Picks up to [`PickInput::n`] ready nodes in rank order and claims them (`in_progress`)
-    /// unless [`PickInput::claim`] is `false`. Decisions are never picked; milestones only when
-    /// [`PickInput::include_milestones`] is set.
+    /// Picks explicit ready ids in input order, or up to [`PickInput::n`] ready nodes in rank
+    /// order when no ids are given. Ranked picks exclude decisions and include milestones only
+    /// when requested; explicit picks allow both kinds. Claiming sets `in_progress` and records
+    /// [`PickInput::assignee`] when present.
     ///
-    /// Validation rejects a claim before the first write; an I/O failure midway leaves the
-    /// files already claimed on disk, and the graph is rebuilt to follow them before the error
-    /// is returned.
+    /// Explicit ids are all validated against fresh disk state before the first write. Every
+    /// claim also checks the file's current status before rewriting it, so a stale store cannot
+    /// overwrite a claim that another loaded store already wrote. An I/O failure midway leaves
+    /// earlier writes on disk, and the graph is rebuilt before the error is returned.
     ///
     /// # Errors
     ///
-    /// Only I/O, when a claimed file cannot be rewritten.
+    /// [`StoreError::NotFound`] for unknown explicit ids, [`StoreError::AlreadyClaimed`] for
+    /// claimed ids, [`StoreError::InvalidRequest`] for blocked, done or cancelled ids and other
+    /// invalid option combinations, [`StoreError::Malformed`] for unreadable frontmatter, and I/O.
     pub fn pick(&mut self, input: &PickInput) -> Result<Vec<PickedTodo>, StoreError> {
-        let candidates = self.dag.pick(input.n, input.rank, input.include_milestones);
+        if !input.claim && input.assignee.is_some() {
+            return Err(StoreError::InvalidRequest(
+                "`assignee` requires claiming; omit it when `claim` is false".to_owned(),
+            ));
+        }
+        let candidates = if input.ids.is_empty() {
+            self.dag.pick(input.n, input.rank, input.include_milestones)
+        } else {
+            self.explicit_candidates(&input.ids)?
+        };
         let mut picked = Vec::new();
         for candidate in candidates {
             let meta = if input.claim {
-                self.set_status(&candidate.meta.id, TodoStatus::InProgress)
+                self.claim(&candidate.meta.id, input.assignee.as_deref())
             } else {
                 Ok(candidate.meta.clone())
             };
@@ -704,7 +765,68 @@ impl GraphStore {
         Ok(picked)
     }
 
-    /// Releases `in_progress` todos back to `open`. Every other id is skipped and returned with
+    /// Validates all explicit ids against a fresh graph and reads every file before any claim.
+    fn explicit_candidates(&mut self, ids: &[String]) -> Result<Vec<Candidate>, StoreError> {
+        self.reload_all()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut candidates = Vec::with_capacity(ids.len());
+        for id in ids {
+            validate_id(id)?;
+            if !seen.insert(id) {
+                return Err(StoreError::InvalidRequest(format!(
+                    "todo `{id}` occurs more than once in the explicit pick batch"
+                )));
+            }
+            let path = self.file_path(id);
+            if !path.exists() {
+                return Err(StoreError::NotFound(id.clone()));
+            }
+            let full = parser::read_full(&path)?;
+            let Some(meta) = full.meta else {
+                return Err(StoreError::Malformed {
+                    file: format!("{id}.md"),
+                    message: problems(&full.diagnostics),
+                });
+            };
+            match meta.status {
+                TodoStatus::InProgress => {
+                    return Err(StoreError::AlreadyClaimed {
+                        id: id.clone(),
+                        assignee: meta.assignee,
+                    });
+                },
+                TodoStatus::Done | TodoStatus::Cancelled => {
+                    return Err(StoreError::InvalidRequest(format!(
+                        "todo `{id}` is {}; explicit ids must name open, ready todos",
+                        meta.status
+                    )));
+                },
+                TodoStatus::Open if !self.dag.is_ready(id) => {
+                    return Err(StoreError::InvalidRequest(format!(
+                        "todo `{id}` is blocked; explicit ids must name open, ready todos"
+                    )));
+                },
+                TodoStatus::Open => {},
+            }
+            candidates.push(Candidate {
+                transitive_unblocks: self.dag.transitive_unblocks(id).unwrap_or(0),
+                meta,
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Releases `in_progress` todos back to `open` without adding a progress note.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::unpick_with_note`].
+    pub fn unpick(&mut self, ids: &[impl AsRef<str>]) -> Result<UnpickOutcome, StoreError> {
+        self.unpick_with_note(ids, None)
+    }
+
+    /// Releases `in_progress` todos back to `open`, clears their assignees and appends `note`
+    /// exactly as supplied to each released body. Every other id is skipped and returned with
     /// its reason: an active todo with another status, and `done`, `cancelled` or unknown ids.
     ///
     /// An I/O failure midway leaves the files already released on disk, and the graph is
@@ -712,8 +834,12 @@ impl GraphStore {
     ///
     /// # Errors
     ///
-    /// Only I/O, when a file cannot be rewritten.
-    pub fn unpick(&mut self, ids: &[impl AsRef<str>]) -> Result<UnpickOutcome, StoreError> {
+    /// Only I/O or [`StoreError::Malformed`], when a file cannot be rewritten safely.
+    pub fn unpick_with_note(
+        &mut self,
+        ids: &[impl AsRef<str>],
+        note: Option<&str>,
+    ) -> Result<UnpickOutcome, StoreError> {
         let mut outcome = UnpickOutcome::default();
         for id in ids {
             let id = id.as_ref();
@@ -724,7 +850,13 @@ impl GraphStore {
                 .or_else(|| self.stored_status(id));
             let reason = match status {
                 Some(TodoStatus::InProgress) => {
-                    let released = match self.set_status(id, TodoStatus::Open) {
+                    let released = match self.set_status_inner(
+                        id,
+                        TodoStatus::Open,
+                        Patch::Clear,
+                        note,
+                        false,
+                    ) {
                         Ok(meta) => meta,
                         Err(err) => return Err(self.err_after_rebuild(err)),
                     };
@@ -1274,9 +1406,33 @@ impl GraphStore {
 
     // ---- writing ----
 
+    /// Claims one todo after checking its current on-disk status. A cross-process filesystem
+    /// lock must wrap [`Self::pick`] so explicit batch validation and every fresh
+    /// read/check/write sequence share the lock.
+    fn claim(&mut self, id: &str, assignee: Option<&str>) -> Result<TodoMeta, StoreError> {
+        self.set_status_inner(
+            id,
+            TodoStatus::InProgress,
+            assignee.map_or(Patch::Keep, |name| Patch::Set(name.to_owned())),
+            None,
+            true,
+        )
+    }
+
     /// Rewrites one todo file with a new status (and `done_at`) and the current timestamps,
     /// keeping the body and the file layout. The in-memory graph is stale until [`Self::rebuild`].
     fn set_status(&mut self, id: &str, status: TodoStatus) -> Result<TodoMeta, StoreError> {
+        self.set_status_inner(id, status, Patch::Keep, None, false)
+    }
+
+    fn set_status_inner(
+        &mut self,
+        id: &str,
+        status: TodoStatus,
+        assignee: Patch<String>,
+        append_body: Option<&str>,
+        require_open: bool,
+    ) -> Result<TodoMeta, StoreError> {
         let full = parser::read_full(&self.file_path(id))?;
         let Some(before) = full.meta.clone() else {
             return Err(StoreError::Malformed {
@@ -1284,6 +1440,23 @@ impl GraphStore {
                 message: problems(&full.diagnostics),
             });
         };
+        if require_open {
+            match before.status {
+                TodoStatus::Open => {},
+                TodoStatus::InProgress => {
+                    return Err(StoreError::AlreadyClaimed {
+                        id: id.to_owned(),
+                        assignee: before.assignee,
+                    });
+                },
+                TodoStatus::Done | TodoStatus::Cancelled => {
+                    return Err(StoreError::InvalidRequest(format!(
+                        "todo `{id}` is {}; only open todos can be claimed",
+                        before.status
+                    )));
+                },
+            }
+        }
         let now = Timestamp::now();
         let mut after = before;
         after.status = status;
@@ -1291,14 +1464,21 @@ impl GraphStore {
             TodoStatus::Done => Some(now),
             _ => None,
         };
+        match assignee {
+            Patch::Set(assignee) => after.assignee = Some(assignee),
+            Patch::Clear => after.assignee = None,
+            Patch::Keep => {},
+        }
         after.updated_at = now;
-        atomic_write(
-            &self.dir,
-            id,
-            &after,
-            full.raw.body.as_slice(),
-            full.raw.format(),
-        )?;
+        let format = full.raw.format();
+        let body = if let Some(append) = append_body {
+            let mut body = full.raw.body;
+            body.extend_from_slice(append.as_bytes());
+            body
+        } else {
+            full.raw.body
+        };
+        atomic_write(&self.dir, id, &after, &body, format)?;
         self.upsert(after.clone());
         Ok(after)
     }
@@ -1533,16 +1713,25 @@ mod tests {
     #[test]
     fn pick_input_default_claims_one_task() {
         let input = PickInput::default();
+        assert_eq!(input.ids, Vec::<String>::new());
         assert_eq!(input.n, 1);
         assert_eq!(input.rank, RankMode::Priority);
         assert!(!input.include_milestones);
         assert!(input.claim);
+        assert_eq!(input.assignee, None);
     }
 
     #[test]
     fn update_input_is_empty_only_when_every_field_is_kept() {
         let empty = UpdateInput::default();
         assert!(empty.is_empty());
+        assert!(
+            !UpdateInput {
+                append_body: Some(String::new()),
+                ..empty.clone()
+            }
+            .is_empty()
+        );
         assert!(
             !UpdateInput {
                 tags: Patch::Set(vec!["x".to_owned()]),
