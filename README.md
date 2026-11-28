@@ -57,7 +57,7 @@ todograph pick --ids parser-api --assignee lane-api
 
 Do not use generic `update` to change the status or assignee of another lane's `in_progress` todo. When releasing your own claim, use `unpick <ID> --note <TEXT>` or `--note-file <PATH>` to append a progress note exactly as supplied. Use `-` as the path to read the note from stdin. `unpick` clears the assignee and returns the todo to `open`.
 
-Commit todo state together with its related landing or in a chore batch. Claims themselves become visible without commits.
+Commit todo state together with its related landing. Claims themselves become visible without commits.
 
 ## Body updates
 
