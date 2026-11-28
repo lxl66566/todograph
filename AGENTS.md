@@ -19,7 +19,10 @@ Each todo item is a standalone Markdown file with YAML frontmatter inside `.agen
 All persisted project data lives exclusively inside `.agents/todograph/`:
 
 - `.agents/todograph/config.toml` — Workspace settings (e.g., `max_description_chars`, default priority).
+- `.agents/todograph/.lock` — Persistent lock file with stable identity across config replacement. `init` adds it to `.agents/todograph/.gitignore` when no ignore file exists.
 - `.agents/todograph/<id>.md` — Individual todo items. `<id>` is the filename stem (validated `[a-z0-9_-]+`).
+
+The primary worktree's `.agents/todograph/` is the shared workspace for all linked Git worktrees. Commands launched in linked worktrees MUST resolve to it automatically. An explicit `--dir` overrides worktree resolution.
 
 ### Rust Source Layout (`src/`)
 
@@ -28,7 +31,11 @@ Maintain strict separation between pure DAG domain logic, filesystem I/O, and tr
 - `src/model.rs` — Core domain types: `TodoMeta`, `TodoStatus`, `TodoType`, `Diagnostic`, `Config`.
 - `src/parser.rs` — Streaming frontmatter-only parser + byte-preserving frontmatter/body splitter & writer.
 - `src/dag.rs` — Pure in-memory DAG engine: topological waves, cycle detection, critical path, readiness, `pick` ranking, graph renderers (Wave/Mermaid/JSON). Zero filesystem I/O in this module.
-- `src/store.rs` — `.agents/todograph/` loader, atomic file writes (temp file + rename), pre-write validation, incremental single-file reload, and debounced directory watcher.
+- `src/store.rs` — `.agents/todograph/` loader, atomic file writes (temp file + rename), pre-write validation, and incremental single-file reload.
+- `src/workspace.rs` — Automatic workspace discovery and primary-worktree resolution.
+- `src/lock.rs` — Cross-process workspace mutation locking.
+- `src/watcher.rs` — Debounced directory watcher.
+- `src/live.rs` — Thread-safe store with watcher-driven reloads and locked mutations.
 - `src/cli.rs` — CLI argument parsing, command dispatch, and human/JSON formatters.
 - `src/mcp.rs` — stdio MCP server exposing tools backed by the shared thread-safe graph store.
 - `src/main.rs` — Entrypoint dispatching CLI subcommands vs MCP stdio server mode.

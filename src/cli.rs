@@ -52,7 +52,10 @@ use crate::{
     store::{
         CreateInput, DoneOutcome, GraphInput, GraphOutput, GraphStore, ListFilter, ListOutcome,
         NewTodo, Patch, PickInput, PickedTodo, ShownTodo, SkippedId, SplitInput, SplitOutcome,
-        StoreError, Unlocked, UnpickOutcome, UpdateInput, UpdateOutcome, find_workspace_dir,
+        StoreError, Unlocked, UnpickOutcome, UpdateInput, UpdateOutcome,
+    },
+    workspace::{
+        find_workspace_dir, init_workspace_dir, project_workspace_dir, resolve_workspace_dir,
     },
 };
 
@@ -67,8 +70,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Project directory that holds `.agents/todograph`; defaults to the nearest one above the
-    /// current directory
+    /// Project directory that holds `.agents/todograph`; defaults to the main worktree's
+    /// workspace, then the nearest one above the current directory
     #[arg(long, global = true, value_name = "PATH")]
     pub dir: Option<PathBuf>,
 
@@ -452,14 +455,17 @@ fn execute(cli: &Cli, out: &mut dyn Write) -> Result<ExitCode, RunError> {
     session.execute(&cli.command)
 }
 
-/// `init` creates `.agents/todograph` under `--dir` or the current directory.
+/// `init` creates `.agents/todograph` under `--dir`, the main worktree, or the current directory.
 fn init(
     dir: Option<&Path>,
     cwd: &Path,
     json: bool,
     out: &mut dyn Write,
 ) -> Result<ExitCode, RunError> {
-    let dir = todograph_dir(dir.unwrap_or(cwd));
+    let dir = match dir {
+        Some(project) => todograph_dir(project),
+        None => init_workspace_dir(cwd)?,
+    };
     let outcome = InitOutcome {
         created: GraphStore::init(&dir)?,
         dir,
@@ -474,16 +480,25 @@ fn init(
 
 /// The `.agents/todograph` directory of a project.
 fn todograph_dir(project: &Path) -> PathBuf {
-    project.join(".agents/todograph")
+    project_workspace_dir(project)
 }
 
-/// The `.agents/todograph` directory of the workspace: the one under `--dir`, else the nearest one
-/// above `cwd`. Nothing found is `not_initialized`, whose message says to run `todograph init`.
+/// The `.agents/todograph` directory of the workspace: the one under `--dir`, else the automatic
+/// workspace above `cwd`. Nothing found is `not_initialized`, whose message says to run `init`.
 fn store_dir(dir: Option<&Path>, cwd: &Path) -> Result<PathBuf, StoreError> {
-    dir.map_or_else(
-        || find_workspace_dir(cwd).ok_or_else(|| StoreError::NotInitialized(cwd.to_path_buf())),
-        |project| Ok(todograph_dir(project)),
-    )
+    if let Some(project) = dir {
+        return Ok(todograph_dir(project));
+    }
+    if let Some(workspace) = find_workspace_dir(cwd)? {
+        return Ok(workspace);
+    }
+    let fallback = resolve_workspace_dir(cwd)?;
+    if fallback == todograph_dir(cwd) {
+        Err(StoreError::NotInitialized(cwd.to_path_buf()))
+    } else {
+        // A linked worktree has a main-worktree target even before that workspace is initialized.
+        Ok(fallback)
+    }
 }
 
 /// Runs the stdio MCP server until the client disconnects.

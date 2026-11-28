@@ -61,7 +61,7 @@ One file per todo, named `.agents/todograph/<id>.md` with `id` matching `[a-z0-9
 | `created_at`, `updated_at` | RFC3339 UTC timestamps                              | required on read        |
 | `done_at`                  | RFC3339 UTC timestamp                               | set when `status: done` |
 
-Unknown keys are kept and re-emitted unchanged on rewrite; the Markdown body is preserved byte-for-byte. Timestamps are managed by todograph. `.agents/todograph/config.toml` holds `max_description_chars` (default `160`) and `default_priority` (default `2`); `init` creates it and never overwrites an existing one.
+Unknown keys are kept and re-emitted unchanged on rewrite; the Markdown body is preserved byte-for-byte. Timestamps are managed by todograph. `.agents/todograph/config.toml` holds `max_description_chars` (default `160`) and `default_priority` (default `2`); `init` creates it without overwriting an existing config. It also creates a default `.gitignore` for the persistent `.lock` when no ignore file exists.
 
 ## Graph behavior
 

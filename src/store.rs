@@ -13,8 +13,10 @@ use std::{
 
 use serde::{Serialize, Serializer};
 
+pub use crate::workspace::find_workspace_dir;
 use crate::{
     dag::{ByType, Dag},
+    lock::WorkspaceLock,
     model::{
         Config, Diagnostic, DiagnosticCode, GraphFormat, InvalidId, Priority, RankMode, Severity,
         Timestamp, TodoMeta, TodoStatus, TodoType, validate_id,
@@ -305,6 +307,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("todo `{0}` already exists")]
     AlreadyExists(String),
+    #[error("cannot resolve the primary worktree from `{}`: {reason}; use `--dir` to select the shared project explicitly", .start.display())]
+    WorkspaceResolution { start: PathBuf, reason: String },
     #[error("description of `{id}` is {actual} chars, limit is {limit}")]
     DescriptionTooLong {
         id: String,
@@ -332,6 +336,7 @@ impl StoreError {
             Self::InvalidId { .. } => "invalid_id",
             Self::NotFound(_) => "not_found",
             Self::AlreadyExists(_) => "already_exists",
+            Self::WorkspaceResolution { .. } => "workspace_resolution",
             Self::DescriptionTooLong { .. } => "description_too_long",
             Self::Cycle { .. } => "cycle",
             Self::InvalidRequest(_) => "invalid_request",
@@ -395,13 +400,19 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
-    /// Creates `dir` and a default `config.toml` when missing.
+    /// Creates `dir`, its persistent lock file and a default `config.toml` when missing. A default
+    /// `.gitignore` excludes the lock when no ignore file exists.
     ///
     /// # Errors
     ///
     /// When `dir` cannot be created or `config.toml` cannot be written.
     pub fn init(dir: &Path) -> Result<bool, StoreError> {
         fs::create_dir_all(dir)?;
+        let _lock = WorkspaceLock::acquire(dir)?;
+        let ignore_path = dir.join(".gitignore");
+        if !ignore_path.exists() {
+            fs::write(ignore_path, "/.lock\n")?;
+        }
         let config_path = dir.join(CONFIG_FILE);
         if config_path.exists() {
             return Ok(false);
@@ -446,6 +457,26 @@ impl GraphStore {
             store.rebuild();
         }
         Ok(store)
+    }
+
+    /// Runs `operation` against a fresh scan while holding the cross-process workspace lock.
+    /// The lock covers the operation's validation and all of its writes. A missing workspace
+    /// returns [`StoreError::NotInitialized`] without creating it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotInitialized`] when the workspace is missing. I/O errors cover lock
+    /// acquisition, workspace reloads and writes.
+    pub fn with_mutation<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        if !self.dir.is_dir() {
+            return Err(StoreError::NotInitialized(self.dir.clone()));
+        }
+        let _lock = WorkspaceLock::acquire(&self.dir)?;
+        self.reload_all()?;
+        Ok(operation(self))
     }
 
     /// Whether `dir` existed when the store was loaded.
@@ -1292,15 +1323,6 @@ impl GraphStore {
             })
             .collect()
     }
-}
-
-/// Walks up from `start` and returns the first `<dir>/.agents/todograph` that exists.
-#[must_use]
-pub fn find_workspace_dir(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .map(|dir| dir.join(".agents/todograph"))
-        .find(|candidate| candidate.is_dir())
 }
 
 /// Reads `config.toml`; a missing or malformed one falls back to [`Config::default`] with a

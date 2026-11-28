@@ -1092,6 +1092,11 @@ fn init_is_idempotent_and_find_locates_workspaces() {
     let dir = TempDir::new().unwrap();
     let todograph = dir.path().join(".agents/todograph");
     assert!(GraphStore::init(&todograph).unwrap());
+    assert_eq!(
+        fs::read_to_string(todograph.join(".gitignore")).unwrap(),
+        "/.lock\n"
+    );
+    assert!(todograph.join(".lock").is_file());
     fs::write(
         todograph.join("config.toml"),
         "max_description_chars = 10\n",
@@ -1111,11 +1116,11 @@ fn init_is_idempotent_and_find_locates_workspaces() {
     );
 
     assert_eq!(
-        find_workspace_dir(&dir.path().join("a/b/c")),
+        find_workspace_dir(&dir.path().join("a/b/c")).unwrap(),
         Some(todograph.clone())
     );
     let bare = TempDir::new().unwrap();
-    assert_eq!(find_workspace_dir(bare.path()), None);
+    assert_eq!(find_workspace_dir(bare.path()).unwrap(), None);
 }
 
 #[test]

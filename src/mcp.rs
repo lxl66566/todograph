@@ -28,6 +28,7 @@ use crate::{
         ListOutcome, NewTodo, Patch, PickedTodo, ShownTodo, SkippedId, SplitInput, SplitOutcome,
         StoreError, Unlocked, UnpickOutcome, UpdateInput, UpdateOutcome,
     },
+    workspace::{project_workspace_dir, resolve_workspace_dir},
 };
 
 /// `TodoStatus` on the tool wire.
@@ -786,14 +787,12 @@ impl From<rmcp::service::ServerInitializeError> for McpError {
 }
 
 /// The `.agents/todograph` directory of the workspace, like the CLI's `--dir`: the one under
-/// `Some(project)`, else the nearest one above `start`, else the one `todograph init` creates
-/// under `start`.
-#[must_use]
-pub fn resolve_dir(start: &Path, dir: Option<&Path>) -> PathBuf {
-    dir.map_or_else(
-        || store::find_workspace_dir(start).unwrap_or_else(|| start.join(".agents/todograph")),
-        |project| project.join(".agents/todograph"),
-    )
+/// `Some(project)`, else the automatic workspace for `start`.
+pub fn resolve_dir(start: &Path, dir: Option<&Path>) -> Result<PathBuf, StoreError> {
+    match dir {
+        Some(project) => Ok(project_workspace_dir(project)),
+        None => resolve_workspace_dir(start),
+    }
 }
 
 /// Runs the stdio MCP server until the client disconnects.
@@ -804,7 +803,7 @@ pub fn resolve_dir(start: &Path, dir: Option<&Path>) -> PathBuf {
 /// once `todograph init` creates it.
 pub async fn serve(dir: Option<&Path>) -> Result<(), McpError> {
     let start = std::env::current_dir().map_err(StoreError::from)?;
-    let dir = resolve_dir(&start, dir);
+    let dir = resolve_dir(&start, dir)?;
     let live = LiveStore::start(&dir)?;
     tracing::info!(dir = %dir.display(), "todograph mcp server ready");
     let service = TodographServer::new(live)
@@ -1226,12 +1225,12 @@ mod tests {
         std::fs::create_dir_all(&nested).expect("create nested dir");
         let empty = tempfile::tempdir().expect("tempdir without a workspace");
 
-        assert_eq!(resolve_dir(&nested, None), workspace);
+        assert_eq!(resolve_dir(&nested, None).unwrap(), workspace.clone());
         // An explicit `--dir` is the project directory; no upward search happens.
-        assert_eq!(resolve_dir(&nested, Some(root.path())), workspace);
+        assert_eq!(resolve_dir(&nested, Some(root.path())).unwrap(), workspace);
         // Without a workspace above, the directory `init` would create under the start is used.
         assert_eq!(
-            resolve_dir(empty.path(), None),
+            resolve_dir(empty.path(), None).unwrap(),
             empty.path().join(".agents/todograph")
         );
     }

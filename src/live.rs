@@ -107,6 +107,16 @@ impl LiveStore {
         f(&mut lock(&self.store))
     }
 
+    /// Runs `f` on freshly reloaded state while holding both the live store lock and the
+    /// cross-process workspace mutation lock.
+    ///
+    /// # Errors
+    ///
+    /// See [`GraphStore::with_mutation`].
+    pub fn with_mutation<R>(&self, f: impl FnOnce(&mut GraphStore) -> R) -> Result<R, StoreError> {
+        lock(&self.store).with_mutation(f)
+    }
+
     /// Stops following the directory and returns once no reload can run anymore. Everything
     /// already loaded stays in the store.
     pub fn stop(self) {
