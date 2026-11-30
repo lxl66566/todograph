@@ -1,40 +1,45 @@
 ---
 name: todograph
-description: Manage work as a dependency graph for humans and AI agents. Use it when the project keeps todos in `.agents/todograph/` as Markdown files with YAML frontmatter, and follow the pick/done/split discipline below.
+description: Drive the todograph CLI, which keeps the project's todos in `.agents/todograph/` as Markdown files with YAML frontmatter forming a flat dependency graph.
 ---
 
 # todograph
 
-todograph stores the project's work as a flat DAG inside `.agents/todograph/`: one Markdown file per todo, YAML frontmatter for metadata, Markdown body for details. Linked Git worktrees automatically use the primary worktree's shared `.agents/todograph/`; the global `--dir <path>` selects a project directory explicitly and overrides that resolution. Use it via the stdio MCP server `todograph mcp` (ten tools, `todograph_<command>`) or the CLI, where every tool has a same-named subcommand with `--kebab-case` flags. Setup is manual by design: copy this skill into your agent setup (for example `~/.agents/skills/`) and wire the MCP server into the client config yourself.
+Each todo is a Markdown file in `.agents/todograph/`: YAML frontmatter for metadata, body for details. Linked Git worktrees share the primary worktree's directory; `--dir <path>` overrides that resolution.
 
-IDs match `[a-z0-9_-]`, at most 64 chars. Descriptions are capped at `max_description_chars` from `config.toml` (default 160); put details in the body. Errors and diagnostics are self-describing: when a tool response reports issues, call `todograph_doctor` and fix each entry per its `fix_hint`.
+IDs match `[a-z0-9_-]+`, up to 64 chars. Descriptions are capped at `max_description_chars` from `config.toml` (default 160); details belong in the body. `create` and `update` reject cycles and over-long descriptions without writing. When output ends with an issue reminder, run `todograph doctor` and fix each entry per its `fix_hint`.
 
-## Working discipline
+## Discipline
 
-1. Orient before working: `todograph_graph` or `todograph_list`, then `todograph_show` on candidates, before claiming anything.
-2. Claim only your lane's IDs with a unique assignee: `todograph_pick` with explicit IDs and `assignee`, or `todograph pick --ids ... --assignee ...`. Claims are process-locked and immediately visible through shared storage. Never use generic `todograph_update` to take another lane's `in_progress` item.
-3. Record the current state and next slice in a progress note when using `todograph_unpick`; it clears the assignee and returns the item to `open`.
-4. Mark work `done` early and often; the response lists what just became ready.
-5. Split a task as soon as it is too big or context is nearly exhausted: `todograph_split` records the finished part as `done`, chains the remaining work as new nodes, and re-wires downstream deps to the tail. Never finish a bloated task out of sunk cost.
-6. Respect node types: ranked `pick` excludes `decision`; target one explicitly only with authorization to act on it. `milestone` needs explicit verification. Never auto-complete either.
-7. For long bodies, keep current state and next slice at the top, with append-only dated history below. Done todos can receive body-only progress and history updates while remaining `done`.
-8. Commit todo state with the related landing or in a chore batch. No commit is required merely to publish a claim.
+1. Orient before claiming: `graph` or `list`, then `show` on the candidates.
+2. Claim only your lane's IDs with a unique assignee: `pick --ids a,b --assignee <name>`. Claims are written under lock and visible to every lane at once. `update` on an `in_progress` todo rejects assignee changes and a return to `open` or `cancelled`; release with `unpick`.
+3. Release with `unpick --note <text>`, stating the current state and the next slice.
+4. Mark work `done` early; the output lists what became ready.
+5. Split as soon as a task is too big or context is nearly exhausted: `split` records the finished part as `done`, chains the remaining work as new todos and re-wires dependents to the tail.
+6. Respect types: ranked `pick` skips `decision`; target one only with authorization to settle it. `milestone` needs explicit verification before `done`.
+7. Long bodies keep **Current state** and **Next slice** at the top, with dated entries appended below. Body-only `update` leaves `done` todos `done`.
+8. Commit todo files with the related landing; a claim alone needs no commit.
 
 ## Semantics
 
-- A todo is ready when it is `open` and every id in its `deps` is done. Deps on cancelled todos warn, on missing todos error.
-- `task` is routine work, the only type ranked `pick` selects. Explicit pick IDs may target ready tasks, decisions, or milestones. `decision` gates a human choice. `milestone` marks wrap-up work (tagging, release checks) and stays `open` until verified manually.
-- Done and cancelled todos stay on disk with their history; they leave the active graph and keep satisfying deps.
+- A todo is ready when it is `open`, outside any cycle, and every dep is `done`. Deps on `cancelled` todos warn, on missing todos error.
+- `task` is routine work. `decision` gates a human choice. `milestone` marks wrap-up work and stays `open` until verified.
+- `done` and `cancelled` todos stay on disk, leave the active graph and keep satisfying deps.
 
-## Tools
+## Commands
 
-- `todograph_graph {format?, focus?, max_waves?, full?}` — head of the DAG: ready and in-progress todos, what they block, cycles, milestones. `format`: `wave` (default; topological layers + critical path), `mermaid`, `json`. Default renders the first 30 nodes; `full: true` renders all. `focus` limits to one todo plus its deps and dependents.
-- `todograph_pick {ids?, n?, rank?, include_milestones?, claim?, assignee?}` — claim up to `n` ready tasks (default 1), ranked by `priority` (default; then unblock count, then age) or `dependents`, or claim the explicit `ids` under `assignee`. `claim: false` selects without marking `in_progress`.
-- `todograph_done {ids}` marks todos done and reports unlocks. `todograph_unpick {ids, note?}` appends the note exactly as supplied, releases claims, and clears their assignees. `todograph_show {ids}` prints frontmatter + body.
-- `todograph_create {id, description, priority?, type?, deps?, tags?, assignee?, body?}` — `priority` 0 (highest) to 3; `deps` and `tags` default to empty.
-- `todograph_update {id, ...same fields as create, status?, clear_assignee?, append_body?}` — patch; omitted fields stay. `deps`/`tags` replace the lists; `clear_assignee: true` removes the assignee. An `in_progress` todo rejects assignee changes and transitions to `open` or `cancelled`; use `todograph_unpick` to release it. `append_body` adds text exactly as supplied and conflicts with `body`.
-- `todograph_split {id, keep?, new: [{id?, description}]}` — `keep` describes the finished part kept in the original todo (becomes `done`); each `new` entry chains after it, and downstream deps of the split todo re-wire to the last node. Omit `new[].id` to generate.
-- `todograph_list {statuses?, tags?, type?, assignee?, limit?}` — filtered listing; `statuses` defaults to open and in_progress, pass `done`/`cancelled` to include archived.
-- `todograph_doctor {}` — every active diagnostic with its `fix_hint`.
+`--json` and `--dir <path>` go before or after the subcommand. `<ID>...` takes several ids; `--deps` and `--tags` take comma-separated lists.
 
-CLI-only: `todograph init` (create `config.toml` in a fresh workspace; MCP mutations are blocked until it runs), plus global `--json` and `--dir <path>`. `create` and `update` accept `--body-file <path>`; `update` also accepts `--append-body <text>` and `--append-body-file <path>`. Use `-` as a body or note file path to read stdin. `unpick` accepts `--note <text>` and `--note-file <path>`. Appended text and notes are added exactly as supplied.
+- `init`: create `.agents/todograph/config.toml`.
+- `graph [--format wave|mermaid|json] [--focus <id>] [--max-waves <n>] [--full]`: the first 30 todos in wave order with the critical path; `--full` renders all, `--focus <id>` one todo with its deps and dependents.
+- `list [--status <open|in_progress|done|cancelled>]... [--tag <tag>]... [--type <task|decision|milestone>] [--assignee <name>] [--all] [--limit <n>]`: one line per todo; active todos by default, `--all` adds the archived ones, `--status` selects statuses explicitly.
+- `show <id>...`: frontmatter and body.
+- `create <id> -d <desc> [--priority 0-3] [--type <task|decision|milestone>] [--deps <ids>] [--tags <tags>] [--assignee <name>] [--body <text> | --body-file <path>]`
+- `update <id> [--description <desc>] [--priority 0-3] [--type <task|decision|milestone>] [--status <open|in_progress|done|cancelled>] [--deps <ids>] [--tags <tags>] [--assignee <name> | --clear-assignee] [--body <text> | --body-file <path> | --append-body <text> | --append-body-file <path>]`: omitted fields stay; `--deps` and `--tags` replace the list, `--deps ""` clears it.
+- `pick [--ids <ids>] [--n <count>] [--rank priority|dependents] [--include-milestones] [--no-claim] [--assignee <name>]`: claim up to `--n` (default 1) ready tasks as `in_progress`, or the explicit ready ids, which may include decisions and milestones. `priority` rank orders by priority, then transitive unblock count, then age; `dependents` puts the unblock count first.
+- `unpick <id>... [--note <text> | --note-file <path>]`: return `in_progress` todos to `open` and clear their assignee.
+- `done <id>...`: mark done and list newly unlocked todos, decisions and milestones.
+- `split <id> [--keep <desc>] --new <id> <desc> [--new <id> <desc>]...`: the original becomes `done`; the new todos chain after it, inherit its type, priority, tags and assignee, and its dependents re-wire to the last one. An empty `<id>` generates `<original>-2`, `-3`, ...
+- `doctor`: every problem with its `fix_hint`.
+
+`-` as a body or note file path reads stdin. Appended text and notes land byte-for-byte, so include the leading newline you need.
